@@ -2,6 +2,7 @@
 """Exercise run --pick and the clickable dashboard on a POSIX pseudo-terminal."""
 from contextlib import contextmanager
 import base64
+import errno
 import fcntl
 import json
 import os
@@ -130,10 +131,16 @@ class Terminal:
         self.since_input = 0
 
     def read(self, timeout):
-        if select.select([self.master], [], [], timeout)[0]:
-            self.data.extend(os.read(self.master, 65536))
-            return True
-        return False
+        if not select.select([self.master], [], [], timeout)[0]:
+            return False
+        try:
+            chunk = os.read(self.master, 65536)
+        except OSError as error:
+            if error.errno == errno.EIO:  # The PTY slave has closed.
+                return False
+            raise
+        self.data.extend(chunk)
+        return bool(chunk)  # EOF may keep the master readable on BSD.
 
     def wait(self, label, timeout=5):
         end = time.monotonic() + timeout
