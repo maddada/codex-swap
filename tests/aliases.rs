@@ -418,14 +418,35 @@ fn resolve_handles_a_non_utf8_home_without_panicking_or_emitting_partial_json() 
 }
 
 #[cfg(unix)]
+fn supports_non_utf8_names(root: &Path) -> bool {
+    use std::{ffi::OsStr, os::unix::ffi::OsStrExt};
+    // Probe the fixture volume: some Unix filesystems require valid UTF-8.
+    let probe = root.join(OsStr::from_bytes(b"probe-\xff"));
+    match fs::write(&probe, []) {
+        Ok(()) => {
+            fs::remove_file(probe).unwrap();
+            true
+        }
+        Err(e) if matches!(e.raw_os_error(), Some(libc::EILSEQ | libc::EINVAL)) => false,
+        Err(e) => panic!("failed to probe filename support: {e}"),
+    }
+}
+
+#[cfg(unix)]
 #[test]
 fn human_reports_handle_native_paths_and_json_fails_cleanly() {
     use std::{
-        ffi::OsString,
-        os::unix::{ffi::OsStringExt, fs::symlink},
+        ffi::OsStr,
+        os::unix::{ffi::OsStrExt, fs::symlink},
     };
     let f = Fixture::new("work");
-    let physical = f.root.join(OsString::from_vec(b"physical-\xff".to_vec()));
+    let raw_names = supports_non_utf8_names(&f.root);
+    let native_name = if raw_names {
+        OsStr::from_bytes(b"physical-\xff")
+    } else {
+        OsStr::new("physical-路径")
+    };
+    let physical = f.root.join(native_name);
     fs::create_dir(&physical).unwrap();
     let alias = f.root.join("linked");
     symlink(&physical, &alias).unwrap();
@@ -435,9 +456,13 @@ fn human_reports_handle_native_paths_and_json_fails_cleanly() {
     for action in ["list", "status"] {
         assert!(f.run(&[action]).status.success());
         let out = f.run(&[action, "--json"]);
-        assert_eq!(out.status.code(), Some(1));
-        assert!(out.stdout.is_empty());
-        assert!(String::from_utf8_lossy(&out.stderr).contains("invalid UTF-8"));
+        if raw_names {
+            assert_eq!(out.status.code(), Some(1));
+            assert!(out.stdout.is_empty());
+            assert!(String::from_utf8_lossy(&out.stderr).contains("invalid UTF-8"));
+        } else {
+            let _: Value = serde_json::from_str(&success(out)).unwrap();
+        }
     }
     let config_path = |json: bool| {
         let mut command = Command::new(env!("CARGO_BIN_EXE_xswap"));
@@ -454,11 +479,20 @@ fn human_reports_handle_native_paths_and_json_fails_cleanly() {
         command.output().unwrap()
     };
     let out = config_path(false);
-    assert!(out.status.success());
-    assert!(String::from_utf8(out.stdout).unwrap().contains(r"\xFF"));
+    let rendered = success(out);
+    assert!(rendered.contains(if raw_names {
+        r"\xFF"
+    } else {
+        "physical-路径"
+    }));
     let out = config_path(true);
-    assert_eq!(out.status.code(), Some(1));
-    assert!(out.stdout.is_empty());
+    if raw_names {
+        assert_eq!(out.status.code(), Some(1));
+        assert!(out.stdout.is_empty());
+    } else {
+        let report: Value = serde_json::from_str(&success(out)).unwrap();
+        assert_eq!(report["config"], json!(physical.join("data/accounts.json")));
+    }
 }
 
 #[cfg(unix)]
@@ -476,8 +510,15 @@ fn non_utf8_backup_path_is_checked_before_creating_json_export() {
         .unwrap();
     assert_eq!(rejected.status.code(), Some(1));
     assert!(rejected.stdout.is_empty());
+    assert!(String::from_utf8_lossy(&rejected.stderr).contains("invalid UTF-8"));
     assert!(!file.exists());
     let saved = f.command().arg("export").arg(&file).output().unwrap();
+    if !supports_non_utf8_names(&f.root) {
+        assert_eq!(saved.status.code(), Some(1));
+        assert!(saved.stdout.is_empty());
+        assert!(!file.exists());
+        return;
+    }
     assert!(
         saved.status.success(),
         "{}",
