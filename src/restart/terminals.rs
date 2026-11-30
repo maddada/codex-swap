@@ -672,7 +672,7 @@ mod tests {
     #[test]
     fn bootstrap_executes_literal_unix_arguments_in_the_expected_directory() -> Result<()> {
         let root = tempfile::tempdir()?;
-        let cwd = root.path().join("' #() $(unlikely) ;\n");
+        let cwd = root.path().canonicalize()?.join("' #() $(unlikely) ;\n");
         fs::create_dir(&cwd)?;
         let probe = cwd.join("test command;'\n");
         fs::write(
