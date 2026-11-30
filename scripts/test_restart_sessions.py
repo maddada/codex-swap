@@ -386,10 +386,24 @@ def main():
     for program in ("unshare", "mount", "tmux", "cc"):
         if not shutil.which(program):
             parser.error(f"{program} is required")
-    for case in ([], ["--attach-failure"]):
-        subprocess.run(["unshare", "--user", "--map-root-user", "--pid", "--fork", "--mount-proc",
-                    sys.executable, __file__, binary, "--worker", os.readlink("/proc/self/ns/pid"),
-                    os.readlink("/proc/self/ns/mnt"), *case], check=True)
+    # Workers mount a private /tmp. With sudo, root in their user namespace can
+    # also lose access to the original runner-owned checkout. Stage only the
+    # suite's inputs under the UID that will be mapped into the namespace.
+    with tempfile.TemporaryDirectory(prefix="xswap-restart-suite-", dir="/var/tmp") as folder:
+        stage = Path(folder)
+        scripts = stage / "scripts"
+        scripts.mkdir()
+        for name in ("test_restart_sessions.py", "test_picker.py", "demo_workflows.py"):
+            shutil.copyfile(SCRIPTS / name, scripts / name)
+        fixtures = stage / "tests/fixtures"
+        fixtures.mkdir(parents=True)
+        shutil.copyfile(SCRIPTS.parent / "tests/fixtures/restart_client.c", fixtures / "restart_client.c")
+        executable = shutil.copy(binary, stage / "xswap")
+        for case in ([], ["--attach-failure"]):
+            subprocess.run(["unshare", "--user", "--map-root-user", "--pid", "--fork", "--mount-proc",
+                            sys.executable, scripts / "test_restart_sessions.py", executable,
+                            "--worker", os.readlink("/proc/self/ns/pid"), os.readlink("/proc/self/ns/mnt"),
+                            *case], cwd=stage, check=True)
 
 
 if __name__ == "__main__":

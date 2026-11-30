@@ -34,7 +34,7 @@ jobs:
           if unshare --user --map-root-user --pid --fork --mount-proc true; then
             python3 scripts/test_restart_sessions.py target/release/xswap
           else
-            sudo python3 scripts/test_restart_sessions.py target/release/xswap
+            sudo python3 -B scripts/test_restart_sessions.py target/release/xswap
           fi
       - name: Check release archives and formula
         if: runner.os == 'Linux'
