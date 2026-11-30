@@ -13,7 +13,7 @@ use std::{
     path::{Path, PathBuf},
 };
 
-#[derive(Clone, Deserialize, Serialize)]
+#[derive(Clone, Deserialize, Serialize, PartialEq, Eq)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct Account {
     pub number: u32,
@@ -59,6 +59,14 @@ fn enabled_by_default() -> bool {
     true
 }
 
+pub struct RunSelection {
+    pub account: Option<Account>,
+    pub live: Option<Account>,
+    pub home: PathBuf,
+    pub source: &'static str,
+    pub mapped_directory: Option<PathBuf>,
+}
+
 pub struct Store {
     pub root: PathBuf,
     pub data: Registry,
@@ -79,6 +87,7 @@ impl Store {
         fsutil::private_dir(&root)?;
         let root = root.canonicalize()?;
         let lock = fsutil::lock(&root.join("registry.lock"), true, true)?;
+        crate::maintenance::recover_interrupted_purge(&root)?;
         let saved = fsutil::optional_bytes(&root.join("accounts.json"))?;
         let mut data = if let Some(bytes) = saved {
             let registry: Registry =
@@ -211,19 +220,44 @@ impl Store {
     /// CDXC:AgentProviders 2026-09-06 DECISION:
     /// The user requested directory-to-account mappings inherited by subfolders.
     /// Explicit launches win; otherwise the nearest canonical ancestor mapping wins before the saved global default.
-    pub fn selected_for_run(&self, identifier: Option<&str>) -> Result<Option<Account>> {
-        if identifier.is_some() {
-            return self.selected(identifier);
-        }
-        let current = std::env::current_dir()?.canonicalize()?;
-        for ancestor in current.ancestors() {
-            if let Some(number) = self.data.directory_mappings.get(ancestor) {
-                let account = self.resolve(&number.to_string())?;
-                Self::require_enabled(&account)?;
-                return Ok(Some(account));
-            }
-        }
-        self.selected(None)
+    pub fn selected_for_run(&self, identifier: Option<&str>) -> Result<RunSelection> {
+        let mapping = if identifier.is_none() {
+            std::env::current_dir()?
+                .canonicalize()?
+                .ancestors()
+                .find_map(|p| self.data.directory_mappings.get_key_value(p))
+        } else {
+            None
+        };
+        let (account, source) = if let Some((_, number)) = mapping {
+            let account = self.resolve(&number.to_string())?;
+            Self::require_enabled(&account)?;
+            (Some(account), "directoryMapping")
+        } else {
+            let account = self.selected(identifier)?;
+            let source = if identifier.is_some() {
+                "explicit"
+            } else if self.data.default.is_some() {
+                "launchDefault"
+            } else if account.is_some() {
+                "originalAccount"
+            } else {
+                "mainHome"
+            };
+            (account, source)
+        };
+        let live = self.observe_live_account();
+        let home = account.as_ref().map_or_else(
+            || self.data.main_home.clone(),
+            |a| self.effective_account(a, live.as_ref()).home,
+        );
+        Ok(RunSelection {
+            account,
+            live,
+            home,
+            source,
+            mapped_directory: mapping.map(|(path, _)| path.clone()),
+        })
     }
 
     pub fn codex_bin(&self, cli: &Cli) -> OsString {
@@ -341,32 +375,68 @@ impl Store {
         Ok(())
     }
 
-    pub fn lease(&self, home: &Path, exclusive: bool) -> Result<File> {
+    #[cfg(target_os = "linux")]
+    pub(crate) fn refuse_lease_stops(&mut self) {
+        self.stop_codex = StopCodex::Never;
+    }
+
+    pub(crate) fn lease_path(&self, home: &Path) -> Result<PathBuf> {
         let dir = self.root.join("locks");
         fsutil::private_dir(&dir)?;
         let hash = format!("{:x}", Sha256::digest(home.as_os_str().as_encoded_bytes()));
-        let path = dir.join(format!("{hash}.lock"));
+        Ok(dir.join(format!("{hash}.lock")))
+    }
+
+    /// Usage is observational: report a busy home immediately without stopping its owner.
+    pub fn usage_lease(&self, home: &Path) -> Result<File> {
+        fsutil::lock(&self.lease_path(home)?, false, false)
+    }
+
+    pub fn lease(&self, home: &Path, exclusive: bool) -> Result<File> {
+        let path = self.lease_path(home)?;
         let error = match fsutil::lock(&path, exclusive, false) {
             Ok(file) => return Ok(file),
             Err(error) if fsutil::contended(&error) => error,
             Err(error) => return Err(error),
         };
-        let holders = crate::platform::lease_holders(&path);
+        let blocking_pids = || {
+            let holders = crate::platform::lease_holders(&path);
+            #[cfg(target_os = "linux")]
+            let holders: Vec<_> = holders
+                .into_iter()
+                .map(|pid| {
+                    crate::restart::supervised_child(&self.root, pid)
+                        .ok()
+                        .flatten()
+                        .unwrap_or(pid)
+                })
+                .collect();
+            holders
+        };
+        let holders = blocking_pids();
         if holders.is_empty() {
             return Err(error);
         }
-        let codex = crate::platform::codex_pids(&self.configured_codex).unwrap_or_default();
-        let shown: Vec<u32> = holders
-            .iter()
-            .copied()
-            .filter(|pid| codex.contains(pid))
-            .collect();
+        let verified = |holders: &[u32]| -> Result<bool> {
+            let codex = crate::platform::codex_pids(&self.configured_codex)?;
+            Ok(holders.iter().all(|pid| codex.contains(pid)))
+        };
+        // A descriptor can also belong to an xswap query or another process.
+        // A request to stop Codex does not authorize stopping those holders.
+        if !verified(&holders)? {
+            return Err(error);
+        }
         crate::platform::clear_codex_blockers(
-            &shown,
             &holders,
             self.stop_codex,
             "is using an account this command changes",
-            || Ok(crate::platform::lease_holders(&path)),
+            || {
+                let current = blocking_pids();
+                if !current.is_empty() && !verified(&current)? {
+                    bail!("account lease is busy; wait for its current operation to finish");
+                }
+                Ok(current)
+            },
         )?;
         fsutil::lock(&path, exclusive, true)
     }

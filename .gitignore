@@ -1,3 +1,26 @@
 /target/
 __pycache__/
 .DS_Store
+
+# Local xswap credentials, exports and usage snapshots.
+auth.json
+/*-backup.json
+/saved-usage.json
+/xswap-usage.json
+/usage.json
+/.codex/sessions/
+/.codex/history.jsonl
+/.xswap/
+/accounts.json
+/accounts/
+/registry.lock
+/locks/
+/login-*/
+/new-login-*/
+/.purge-accounts-*/
+/.purge-login-*/
+/.xswap-purge.json
+/.restart-client-*/
+/reset-policies.json
+/reset/
+/resume-*.json

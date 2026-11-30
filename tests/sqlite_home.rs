@@ -198,3 +198,73 @@ fn sharing_rejects_sqlite_overrides_and_login_keeps_its_isolated_anchor() {
     assert!(!staging.exists());
     assert!(!fixture.user.join("shared-state").exists());
 }
+
+#[test]
+fn failed_history_setup_preserves_private_launch_and_preference() {
+    let f = Fixture::new();
+    let registry = f.data.join("accounts.json");
+    let before = fs::read(&registry).unwrap();
+    let archive = f.main.join("archived_sessions");
+    fs::write(&archive, "unrelated file").unwrap();
+    let enable = || f.invoke(&["run", "fixture", "--share-history"]);
+    assert!(!enable().status.success());
+    assert_eq!(fs::read(&registry).unwrap(), before);
+    assert!(fs::symlink_metadata(f.account.join("sessions")).is_err());
+    assert!(f.invoke(&["run", "fixture"]).status.success());
+    fs::remove_file(archive).unwrap();
+
+    fs::write(f.main.join("config.toml"), "sqlite_home = 42").unwrap();
+    assert!(!enable().status.success());
+    assert_eq!(fs::read(&registry).unwrap(), before);
+    assert!(fs::symlink_metadata(f.account.join("sessions")).is_err());
+    fs::remove_file(f.main.join("config.toml")).unwrap();
+
+    // Recover a partial link left by an older version without starting a writer
+    // against private SQLite or removing anything from the shared transcript.
+    fs::create_dir_all(f.main.join("sessions")).unwrap();
+    fs::write(f.main.join("sessions/thread"), "keep").unwrap();
+    std::os::unix::fs::symlink(f.main.join("sessions"), f.account.join("sessions")).unwrap();
+    let partial = f.invoke(&["run", "fixture"]);
+    assert!(!partial.status.success());
+    assert!(String::from_utf8_lossy(&partial.stderr).contains("--share-history"));
+    assert!(enable().status.success());
+    assert_eq!(
+        fs::read(f.account.join("sessions/thread")).unwrap(),
+        b"keep"
+    );
+    assert!(f.account.join("thread-writer-locks").is_symlink());
+}
+
+#[test]
+fn active_account_remembers_explicit_opt_in_after_leaving_main_home() {
+    let f = Fixture::new();
+    fs::copy(f.account.join("auth.json"), f.main.join("auth.json")).unwrap();
+    let registry = || -> serde_json::Value {
+        serde_json::from_slice(&fs::read(f.data.join("accounts.json")).unwrap()).unwrap()
+    };
+    assert!(f.invoke(&["run", "fixture"]).status.success());
+    assert_eq!(registry()["accounts"][0]["shareHistory"], false);
+    fs::create_dir(f.account.join("sessions")).unwrap();
+    assert!(
+        !f.invoke(&["run", "fixture", "--share-history"])
+            .status
+            .success()
+    );
+    assert_eq!(registry()["accounts"][0]["shareHistory"], false);
+    fs::remove_dir(f.account.join("sessions")).unwrap();
+    assert!(
+        f.invoke(&["run", "fixture", "--share-history"])
+            .status
+            .success()
+    );
+    assert_eq!(registry()["accounts"][0]["shareHistory"], true);
+    fs::remove_file(f.main.join("auth.json")).unwrap();
+    let launch = f.invoke(&["run", "fixture"]);
+    assert!(launch.status.success());
+    let out = String::from_utf8(launch.stdout).unwrap();
+    assert_eq!(Path::new(out.lines().next().unwrap()), f.main);
+    assert_eq!(
+        f.account.join("sessions").canonicalize().unwrap(),
+        f.main.join("sessions")
+    );
+}

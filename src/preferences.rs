@@ -50,7 +50,15 @@ pub fn configure(cli: &Cli, action: Option<&ConfigAction>, output: &Output) -> R
             json!({"codex-bin": value(&store, "codex-bin")?, "default-account": value(&store, "default-account")?}),
             output,
         ),
-        ConfigAction::Path => emit(json!(store.root.join("accounts.json")), output),
+        ConfigAction::Path => {
+            let path = store.root.join("accounts.json");
+            if output.json {
+                emit(serde_json::to_value(path)?, output)
+            } else {
+                println!("{}", crate::fsutil::display_path(&path));
+                Ok(())
+            }
+        }
         ConfigAction::Get { key } => emit(value(&store, key)?, output),
         ConfigAction::Set { key, value: new } => {
             match key.as_str() {

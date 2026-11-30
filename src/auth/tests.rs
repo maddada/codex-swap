@@ -227,3 +227,22 @@ fn malformed_modes_and_auth_material_fail_all_shared_parser_entrypoints() {
 fn fsutil_write(home: &Path, document: &Value) {
     crate::fsutil::atomic_json(&home.join("auth.json"), document).unwrap();
 }
+
+#[test]
+fn optional_last_refresh_matches_native_timestamp_format() {
+    let mut doc = chatgpt_auth();
+    for value in [
+        Value::Null,
+        json!("2026-09-06T01:02:03Z"),
+        json!("2026-09-05T18:02:03.123456-07:00"),
+    ] {
+        doc["last_refresh"] = value;
+        assert!(identity_value(&doc).is_ok());
+    }
+    for value in [json!("secret-bad-time"), json!(123), json!(true)] {
+        doc["last_refresh"] = value;
+        let error = identity_value(&doc).err().unwrap().to_string();
+        assert!(error.contains("last_refresh"));
+        assert!(!error.contains("secret-bad-time"));
+    }
+}

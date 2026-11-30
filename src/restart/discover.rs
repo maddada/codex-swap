@@ -1,0 +1,452 @@
+//! Attribute a foreground Linux Codex TUI to one persisted thread. A filename,
+//! process name or recent modification time alone is not a session identity.
+use super::valid_uuid;
+use anyhow::{Context, Result, bail, ensure};
+use serde::Deserialize;
+use std::{
+    collections::BTreeSet,
+    ffi::OsStr,
+    fs::{self, File, OpenOptions},
+    io::{BufRead, BufReader, ErrorKind, Read},
+    os::unix::fs::{FileTypeExt, MetadataExt, OpenOptionsExt},
+    path::{Path, PathBuf},
+};
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(super) struct Session {
+    pub(super) pid: u32,
+    pub(super) uuid: String,
+    pub(super) cwd: PathBuf,
+    pub(super) tty: PathBuf,
+    start_ticks: u64,
+    rollout: PathBuf,
+    inode: (u64, u64),
+    forked_from: Option<String>,
+}
+
+pub(super) fn discover(pids: &[u32], main_home: &Path, configured: &OsStr) -> Result<Vec<Session>> {
+    if pids.is_empty() {
+        return Ok(Vec::new());
+    }
+    let sessions = main_home
+        .join("sessions")
+        .canonicalize()
+        .context("no accessible shared Codex sessions directory")?;
+    let locks = main_home
+        .join("thread-writer-locks")
+        .canonicalize()
+        .context("no accessible shared Codex thread lock directory")?;
+    let sqlite = crate::sharing::sqlite_home(main_home)?
+        .canonicalize()
+        .context("no accessible shared Codex SQLite directory")?;
+    let mut result = Vec::new();
+    let mut seen = BTreeSet::new();
+    for &pid in pids {
+        let session = inspect(pid, &sessions, &locks, &sqlite, configured)
+            .with_context(|| format!("cannot safely restart Codex PID {pid}"))?;
+        ensure!(
+            seen.insert(session.uuid.clone()),
+            "multiple processes report the same thread"
+        );
+        result.push(session);
+    }
+    result.sort_by_key(|s| s.pid);
+    Ok(result)
+}
+
+fn rollout_id<'a>(name: &'a str, path: &Path, sessions: &Path) -> Result<&'a str> {
+    let stem = name
+        .strip_prefix("rollout-")
+        .and_then(|s| s.strip_suffix(".jsonl"))
+        .context("invalid rollout filename")?;
+    let (stamp, id) = stem
+        .split_at_checked(19)
+        .context("invalid rollout filename")?;
+    let id = id
+        .strip_prefix('-')
+        .filter(|id| valid_uuid(id))
+        .context("invalid rollout thread ID")?;
+    ensure!(
+        stamp.is_ascii()
+            && chrono::NaiveDateTime::parse_from_str(stamp, "%Y-%m-%dT%H-%M-%S").is_ok(),
+        "invalid rollout timestamp"
+    );
+    let directory = sessions
+        .join(&stamp[0..4])
+        .join(&stamp[5..7])
+        .join(&stamp[8..10]);
+    ensure!(
+        path.parent() == Some(directory.as_path()),
+        "rollout is outside its shared session directory"
+    );
+    Ok(id)
+}
+
+/// Only replay an interactive invocation whose account/SQLite settings we
+/// understand. Never replay user prompts, exec, fork, --last, profiles or flags
+/// that could grant different permissions. Keep arguments out of diagnostics.
+fn invocation(args: &[u8], sqlite: &Path) -> Result<Option<String>> {
+    let mut words = args.strip_suffix(&[0]).unwrap_or(args).split(|&b| b == 0);
+    words.next().context("missing Codex executable")?;
+    while let Some(arg) = words.next() {
+        match arg {
+            b"--no-daemon" => (),
+            b"-c" => {
+                let setting = words.next().context("missing Codex setting")?;
+                if setting == br#"cli_auth_credentials_store="file""# {
+                    continue;
+                }
+                let path: toml::Value = std::str::from_utf8(setting)
+                    .ok()
+                    .and_then(|s| s.parse().ok())
+                    .context("unsupported Codex configuration override")?;
+                ensure!(
+                    path.as_table().is_some_and(|t| t.len() == 1)
+                        && path
+                            .get("sqlite_home")
+                            .and_then(|v| v.as_str())
+                            .is_some_and(|s| Path::new(s).is_absolute()
+                                && Path::new(s).canonicalize().is_ok_and(|p| p == sqlite)),
+                    "unsupported Codex configuration override"
+                );
+            }
+            b"resume" => {
+                let id = words
+                    .next()
+                    .and_then(|s| std::str::from_utf8(s).ok())
+                    .filter(|id| valid_uuid(id))
+                    .context("resume command has no explicit thread UUID")?;
+                ensure!(words.next().is_none(), "resume includes extra arguments");
+                return Ok(Some(id.to_owned()));
+            }
+            _ => bail!("only plain interactive Codex sessions or resume UUID can be restarted"),
+        }
+    }
+    Ok(None)
+}
+
+fn inspect(
+    pid: u32,
+    sessions: &Path,
+    locks: &Path,
+    sqlite: &Path,
+    configured: &OsStr,
+) -> Result<Session> {
+    let proc = PathBuf::from(format!("/proc/{pid}"));
+    ensure!(
+        fs::metadata(&proc)?.uid() == unsafe { libc::geteuid() },
+        "process owner changed"
+    );
+    let exe = fs::read_link(proc.join("exe"))?;
+    let name = exe.file_name().context("unrecognized executable")?;
+    ensure!(
+        name == "codex" || Some(name) == Path::new(configured).file_name(),
+        "process is not the native Codex TUI"
+    );
+    let args = fs::read(proc.join("cmdline"))?;
+    let requested = invocation(&args, sqlite)?;
+    let cwd = proc.join("cwd").canonicalize()?;
+    let tty_fd = proc.join("fd/0");
+    let tty = fs::read_link(&tty_fd)?;
+    let meta = fs::metadata(&tty_fd)?;
+    ensure!(
+        meta.file_type().is_char_device() && tty.starts_with("/dev/pts"),
+        "no restartable terminal"
+    );
+    for fd in ["fd/1", "fd/2"] {
+        ensure!(
+            fs::read_link(proc.join(fd))? == tty,
+            "terminal output is redirected"
+        );
+    }
+    let stat = fs::read(proc.join("stat"))?;
+    let closing = stat
+        .iter()
+        .rposition(|&b| b == b')')
+        .context("invalid process stat")?;
+    let fields: Vec<&str> = std::str::from_utf8(&stat[closing + 1..])?
+        .split_whitespace()
+        .collect();
+    let field = |i: usize| fields.get(i).context("incomplete process stat");
+    ensure!(
+        field(2)? == field(5)? && u64::from(field(4)?.parse::<i32>()? as u32) == meta.rdev(),
+        "Codex is not the foreground terminal process group"
+    );
+    let start_ticks = field(19)?.parse()?;
+
+    let mut lock_id = None;
+    let mut rollout = None;
+    let mut state_db = false;
+    for entry in fs::read_dir(proc.join("fd"))? {
+        let entry = entry?;
+        let path = match fs::read_link(entry.path()) {
+            Ok(p) => p,
+            Err(e) if e.kind() == ErrorKind::NotFound => continue,
+            Err(e) => return Err(e.into()),
+        };
+        let Some(name) = path.file_name().and_then(OsStr::to_str) else {
+            continue;
+        };
+        if let Some(id) = name.strip_suffix(".lock").filter(|s| valid_uuid(s)) {
+            ensure!(
+                path.parent() == Some(locks) && path.canonicalize()? == path,
+                "thread writer belongs to a different Codex history"
+            );
+            let info = fs::read_to_string(proc.join("fdinfo").join(entry.file_name()))?;
+            let held = info
+                .lines()
+                .filter_map(|l| l.strip_prefix("lock:"))
+                .any(|l| {
+                    let w: Vec<_> = l.split_whitespace().collect();
+                    w.get(1..4) == Some(&["FLOCK", "ADVISORY", "WRITE"])
+                        && w.get(4).and_then(|n| n.parse::<u32>().ok()) == Some(pid)
+                });
+            ensure!(
+                held && same_file(&entry.path(), &path)?,
+                "no stable exclusive thread writer"
+            );
+            ensure!(
+                lock_id.replace(id.to_owned()).is_none(),
+                "multiple live thread writers"
+            );
+        } else if name.starts_with("rollout-") && name.ends_with(".jsonl") {
+            let id = rollout_id(name, &path, sessions)?;
+            ensure!(
+                path.canonicalize()? == path,
+                "rollout belongs to a different Codex history"
+            );
+            let info = fs::read_to_string(proc.join("fdinfo").join(entry.file_name()))?;
+            let flags = info
+                .lines()
+                .find_map(|l| l.strip_prefix("flags:"))
+                .and_then(|s| i32::from_str_radix(s.trim(), 8).ok())
+                .context("missing rollout open mode")?;
+            ensure!(
+                flags & libc::O_APPEND != 0 && flags & libc::O_ACCMODE != libc::O_RDONLY,
+                "rollout is not open for append"
+            );
+            ensure!(
+                rollout
+                    .replace((id.to_owned(), path, entry.path()))
+                    .is_none(),
+                "multiple open rollouts"
+            );
+        } else if name
+            .strip_prefix("state_")
+            .and_then(|s| s.strip_suffix(".sqlite"))
+            .is_some_and(|s| !s.is_empty() && s.bytes().all(|b| b.is_ascii_digit()))
+        {
+            ensure!(
+                path.parent() == Some(sqlite)
+                    && path.canonicalize()? == path
+                    && same_file(&entry.path(), &path)?,
+                "Codex uses a different SQLite state directory"
+            );
+            state_db = true;
+        }
+    }
+    ensure!(state_db, "no open shared SQLite state database");
+    let (id, path, fd) = rollout.context("no persisted rollout open in this TUI")?;
+    ensure!(
+        lock_id.as_ref() == Some(&id),
+        "open rollout and thread writer do not match"
+    );
+    ensure!(
+        requested.as_deref().is_none_or(|s| s == id),
+        "Codex changed its thread since launch"
+    );
+    let opened = open_regular(&fd)?;
+    let m = opened.metadata()?;
+    let inode = (m.dev(), m.ino());
+    let saved = fs::metadata(&path)?;
+    ensure!(
+        (saved.dev(), saved.ino()) == inode && same_file(&fd, &path)?,
+        "rollout changed during discovery"
+    );
+    let forked_from = verify_header(opened, &id, &cwd)?;
+    ensure!(
+        forked_from.is_none() || requested.is_some(),
+        "a forked thread must have been opened with its explicit resume UUID"
+    );
+    Ok(Session {
+        pid,
+        uuid: id,
+        cwd,
+        tty,
+        start_ticks,
+        rollout: path,
+        inode,
+        forked_from,
+    })
+}
+
+fn same_file(a: &Path, b: &Path) -> Result<bool> {
+    let (a, b) = (fs::metadata(a)?, fs::metadata(b)?);
+    Ok(a.is_file() && b.is_file() && (a.dev(), a.ino()) == (b.dev(), b.ino()))
+}
+
+fn open_regular(path: &Path) -> Result<File> {
+    let f = OpenOptions::new()
+        .read(true)
+        .custom_flags(libc::O_NONBLOCK)
+        .open(path)?;
+    ensure!(f.metadata()?.is_file(), "rollout is not a regular file");
+    Ok(f)
+}
+
+fn verify_header(f: File, id: &str, cwd: &Path) -> Result<Option<String>> {
+    #[derive(Deserialize)]
+    struct Header {
+        #[serde(rename = "type")]
+        kind: String,
+        payload: Metadata,
+    }
+    #[derive(Deserialize)]
+    struct Metadata {
+        id: String,
+        session_id: Option<String>,
+        forked_from_id: Option<String>,
+        cwd: PathBuf,
+        source: serde_json::Value,
+    }
+    const LIMIT: u64 = 2 * 1024 * 1024;
+    let mut first = Vec::new();
+    BufReader::new(f)
+        .take(LIMIT + 1)
+        .read_until(b'\n', &mut first)?;
+    ensure!(
+        first.len() as u64 <= LIMIT && first.last() == Some(&b'\n'),
+        "incomplete rollout metadata"
+    );
+    let header: Header = serde_json::from_slice(&first)
+        .ok()
+        .context("invalid rollout metadata")?;
+    ensure!(
+        header.kind == "session_meta"
+            && header.payload.id == id
+            && header.payload.session_id.as_ref().is_none_or(|s| s == id)
+            && header
+                .payload
+                .forked_from_id
+                .as_deref()
+                .is_none_or(valid_uuid)
+            && header.payload.source.as_str() == Some("cli"),
+        "rollout is not the expected interactive CLI thread"
+    );
+    ensure!(
+        header.payload.cwd.is_absolute() && header.payload.cwd.canonicalize()? == cwd,
+        "rollout working directory differs from its terminal"
+    );
+    Ok(header.payload.forked_from_id)
+}
+
+impl Session {
+    pub(super) fn same_rollout(&self, other: &Self) -> bool {
+        self.uuid == other.uuid
+            && self.cwd == other.cwd
+            && self.rollout == other.rollout
+            && self.inode == other.inode
+            && self.forked_from == other.forked_from
+    }
+
+    pub(super) fn verify_saved(&self) -> Result<()> {
+        let f = open_regular(&self.rollout)?;
+        let m = f.metadata()?;
+        ensure!(
+            (m.dev(), m.ino()) == self.inode,
+            "saved rollout was replaced"
+        );
+        ensure!(
+            verify_header(f, &self.uuid, &self.cwd)? == self.forked_from,
+            "saved thread lineage changed"
+        );
+        Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::{io::Write, os::unix::fs::symlink};
+    const ID: &str = "019abcdef0-0000-7000-8000-1234567890ab";
+
+    #[test]
+    fn allow_only_equivalent_account_and_sqlite_overrides() {
+        let root = tempfile::tempdir().unwrap();
+        let sqlite = root.path().canonicalize().unwrap();
+        let alias = sqlite.join("alias");
+        symlink(&sqlite, &alias).unwrap();
+        let id = "019abcde-0000-7000-8000-1234567890ab";
+        let args = format!(
+            "codex\0-c\0cli_auth_credentials_store=\"file\"\0-c\0sqlite_home='{}'\0--no-daemon\0resume\0{id}\0",
+            alias.display()
+        );
+        assert_eq!(
+            invocation(args.as_bytes(), &sqlite).unwrap().as_deref(),
+            Some(id)
+        );
+        for words in [
+            vec!["exec", "resume", id],
+            vec!["--profile", "p", "resume", id],
+            vec!["--no-daemon", "-c", "sqlite_home = '/elsewhere'"],
+            vec!["-c", "sqlite_home = '.'"],
+            vec!["-c", "cli_auth_credentials_store=\"auto\""],
+            vec!["resume", "--last"],
+            vec!["resume", ID],
+            vec!["resume", id, "PRIVATE_PROMPT"],
+            vec!["fork", id],
+            vec!["app-server"],
+        ] {
+            let args = format!("codex\0{}", words.join("\0"));
+            let error = invocation(args.as_bytes(), &sqlite).unwrap_err();
+            assert!(!format!("{error:#}").contains("PRIVATE_PROMPT"));
+        }
+    }
+
+    #[test]
+    fn saved_header_requires_original_file_cwd_and_owner_thread() {
+        let root = tempfile::tempdir().unwrap();
+        let home = root.path().canonicalize().unwrap();
+        let id = "019abcde-0000-7000-8000-1234567890ab";
+        let dir = home.join("2026/11/29");
+        fs::create_dir_all(&dir).unwrap();
+        let name = format!("rollout-2026-11-29T20-00-00-{id}.jsonl");
+        let path = dir.join(&name);
+        assert_eq!(rollout_id(&name, &path, &home).unwrap(), id);
+        assert!(rollout_id(&name, &home.join(&name), &home).is_err());
+        let mut file = File::create(&path).unwrap();
+        let header = serde_json::json!({"type":"session_meta","payload":{"id":id,"cwd":home,"source":"cli"}});
+        writeln!(&mut file, "{header}").unwrap();
+        let stat = file.metadata().unwrap();
+        let s = Session {
+            pid: 1,
+            uuid: id.into(),
+            tty: "/dev/pts/1".into(),
+            start_ticks: 0,
+            cwd: home.clone(),
+            rollout: path.clone(),
+            inode: (stat.dev(), stat.ino()),
+            forked_from: None,
+        };
+        s.verify_saved().unwrap();
+        for (field, value) in [
+            ("source", serde_json::json!({"subagent":"review"})),
+            ("id", serde_json::json!(ID)),
+            ("cwd", serde_json::json!(&dir)),
+            ("session_id", serde_json::json!(ID)),
+            (
+                "forked_from_id",
+                serde_json::json!("019abcde-0000-7000-8000-1234567890bb"),
+            ),
+        ] {
+            let mut bad = header.clone();
+            bad["payload"][field] = value;
+            fs::write(&path, format!("{bad}\n")).unwrap();
+            assert!(s.verify_saved().is_err());
+        }
+        let replacement = home.join("replacement");
+        fs::write(&replacement, format!("{header}\n")).unwrap();
+        fs::rename(replacement, &path).unwrap();
+        assert!(s.verify_saved().is_err());
+    }
+}

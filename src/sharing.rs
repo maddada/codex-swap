@@ -1,8 +1,17 @@
 use anyhow::{Context, Result, bail};
-use std::{fs, io::ErrorKind, path::Path};
+use std::{
+    fs,
+    io::ErrorKind,
+    path::{Path, PathBuf},
+};
 
 #[cfg(unix)]
-use std::os::unix::fs::{OpenOptionsExt, symlink};
+use std::os::unix::fs::OpenOptionsExt;
+
+#[cfg(unix)]
+fn symlink(source: &Path, dest: &Path, _directory: bool) -> std::io::Result<()> {
+    std::os::unix::fs::symlink(source, dest)
+}
 
 #[cfg(windows)]
 fn symlink(source: &Path, dest: &Path, directory: bool) -> Result<()> {
@@ -43,13 +52,8 @@ fn link(source: &Path, dest: &Path) -> Result<()> {
 
 pub(crate) fn link_with_kind(source: &Path, dest: &Path, directory: bool) -> Result<()> {
     if !check_link(source, dest)? {
-        #[cfg(unix)]
-        symlink(source, dest)?;
-        #[cfg(windows)]
         symlink(source, dest, directory)?;
     }
-    #[cfg(unix)]
-    let _ = directory;
     Ok(())
 }
 
@@ -112,41 +116,117 @@ pub fn config(main: &Path, home: &Path) -> Result<()> {
 /// Accounts share conversations so the user can resume or fork the same Codex session under another login, matching their cswap --share-history wrappers.
 /// SQLite uses one canonical directory via the launch override, not individual database symlinks, so WAL and SHM files stay together.
 /// Codex's thread-writer-locks directory is shared too, preventing two account homes from independently owning the same conversation writer.
-pub fn history(main: &Path, home: &Path) -> Result<()> {
-    if main == home {
-        return Ok(());
-    }
-    // Check every destination before creating links, avoiding a half-shared profile on ordinary conflicts.
-    for name in HISTORY_DIRS.iter().chain(HISTORY_FILES) {
-        let dest = home.join(name);
-        if let Ok(meta) = fs::symlink_metadata(&dest) {
-            if !meta.file_type().is_symlink() {
-                bail!(
-                    "{} already contains private history; merge/preserve it before enabling shared history",
-                    dest.display()
-                );
+#[derive(Default)]
+pub(crate) struct HistoryLinks {
+    // Only record links this operation created. Main-home transcripts may be in use.
+    created: Vec<(PathBuf, PathBuf, bool)>,
+}
+
+fn history_items() -> impl Iterator<Item = (&'static str, bool)> {
+    HISTORY_DIRS
+        .iter()
+        .map(|&n| (n, true))
+        .chain(HISTORY_FILES.iter().map(|&n| (n, false)))
+}
+
+impl HistoryLinks {
+    pub(crate) fn apply(&mut self, main: &Path, home: &Path) -> Result<()> {
+        // Check the SQLite anchor even when preparing a dormant account snapshot.
+        sqlite_home(main)?;
+        if main == home {
+            return Ok(());
+        }
+        let mut missing = Vec::new();
+        for (name, directory) in history_items() {
+            let source = main.join(name);
+            let dest = home.join(name);
+            match fs::metadata(&source) {
+                Ok(meta) if (directory && !meta.is_dir()) || (!directory && !meta.is_file()) => {
+                    bail!(
+                        "unexpected file type for shared history at {}",
+                        source.display()
+                    )
+                }
+                Err(e) if e.kind() != ErrorKind::NotFound => return Err(e.into()),
+                _ => (),
             }
-            let target = fs::read_link(&dest)?;
-            let target = if target.is_absolute() {
-                target
-            } else {
-                home.join(target)
-            };
-            if crate::fsutil::absolute(&target)? != crate::fsutil::absolute(&main.join(name))? {
-                bail!("{} links to different history", dest.display());
+            if !check_link(&source, &dest).context("cannot share private history")? {
+                missing.push((dest, source, directory));
             }
         }
+        // Prepare every source before exposing any new link in the account home.
+        for (name, directory) in history_items() {
+            let source = main.join(name);
+            if directory {
+                fs::create_dir_all(source)?;
+            } else {
+                append_file(&source)?;
+            }
+        }
+        for (dest, source, directory) in missing {
+            symlink(&source, &dest, directory)?;
+            self.created.push((dest, source, directory));
+        }
+        Ok(())
     }
-    for name in HISTORY_DIRS {
-        let source = main.join(name);
-        fs::create_dir_all(&source)?;
-        link(&source, &home.join(name))?;
+
+    pub(crate) fn rollback(&mut self) -> Result<()> {
+        let mut errors = Vec::new();
+        for (dest, source, _directory) in self.created.drain(..).rev() {
+            let remove = || -> Result<()> {
+                match fs::read_link(&dest) {
+                    Ok(target) if target == source => (),
+                    Err(e) if e.kind() == ErrorKind::NotFound => return Ok(()),
+                    _ => bail!("link changed since creation"),
+                }
+                #[cfg(windows)]
+                if _directory {
+                    return Ok(fs::remove_dir(&dest)?);
+                }
+                Ok(fs::remove_file(&dest)?)
+            };
+            if let Err(e) = remove() {
+                errors.push(format!("{}: {e:#}", dest.display()));
+            }
+        }
+        anyhow::ensure!(
+            errors.is_empty(),
+            "could not roll back shared history: {}",
+            errors.join(", ")
+        );
+        Ok(())
     }
-    for name in HISTORY_FILES {
-        let source = main.join(name);
-        // Create without truncating: Codex may be appending to the shared index right now.
-        append_file(&source)?;
-        link(&source, &home.join(name))?;
+}
+
+pub fn history(main: &Path, home: &Path) -> Result<()> {
+    let mut links = HistoryLinks::default();
+    if let Err(e) = links.apply(main, home) {
+        links
+            .rollback()
+            .with_context(|| format!("history setup failed ({e:#})"))?;
+        return Err(e);
+    }
+    Ok(())
+}
+
+/// A crashed or older enable operation could leave links without a saved
+/// preference. A private launch must never combine those links with private SQLite.
+pub(crate) fn check_private_history(main: &Path, home: &Path) -> Result<()> {
+    for (name, _) in history_items() {
+        let dest = home.join(name);
+        match fs::symlink_metadata(&dest) {
+            Ok(metadata) if metadata.file_type().is_symlink() => {
+                let target = home.join(fs::read_link(&dest)?);
+                if crate::fsutil::absolute(&target)? == crate::fsutil::absolute(&main.join(name))? {
+                    bail!(
+                        "{} links to shared history while sharing is disabled; run with --share-history to finish setup or restore private history",
+                        dest.display()
+                    );
+                }
+            }
+            Err(e) if e.kind() != ErrorKind::NotFound => return Err(e.into()),
+            _ => (),
+        }
     }
     Ok(())
 }
@@ -166,11 +246,14 @@ pub fn sqlite_home(main: &Path) -> Result<std::path::PathBuf> {
                 .as_str()
                 .context("sqlite_home must be a path string")?,
         );
-        return Ok(crate::fsutil::resolve_config_path(
-            path,
-            main,
-            &crate::fsutil::config_user_home()?,
-        ));
+        let resolved =
+            crate::fsutil::resolve_config_path(path, main, &crate::fsutil::config_user_home()?);
+        match fs::metadata(&resolved) {
+            Ok(meta) if !meta.is_dir() => bail!("sqlite_home must refer to a directory"),
+            Err(e) if e.kind() != ErrorKind::NotFound => return Err(e.into()),
+            _ => (),
+        }
+        return Ok(resolved);
     }
     Ok(main.to_owned())
 }

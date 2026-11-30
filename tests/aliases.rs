@@ -71,6 +71,9 @@ impl Fixture {
     fn command(&self) -> Command {
         let mut command = Command::new(env!("CARGO_BIN_EXE_xswap"));
         command
+            .env("HOME", &self.root)
+            .env("USERPROFILE", &self.root)
+            .env("CODEX_HOME", &self.main)
             .arg("--data-dir")
             .arg(&self.data)
             .arg("--codex-home")
@@ -286,4 +289,201 @@ fn explicit_accounts_and_default_child_arguments_stay_distinct() {
     }
     check(None, 2);
     check(Some("personal"), 2);
+}
+
+#[test]
+fn resolve_explains_the_same_home_and_account_as_run() {
+    let fixture = Fixture::new("work");
+    fixture.compile_child();
+    // The global login is slot 1, while the saved launch default is slot 2.
+    write_json(&fixture.main.join("auth.json"), &auth(1));
+    let project = fixture.root.join("project");
+    let child = project.join("sub");
+    let deep = child.join("deep");
+    fs::create_dir_all(&deep).unwrap();
+    for (alias, directory) in [("personal", &project), ("work", &child)] {
+        success(
+            fixture
+                .command()
+                .args(["map", alias])
+                .arg(directory)
+                .output()
+                .unwrap(),
+        );
+    }
+    let check = |cwd: &Path,
+                 selection: Option<&str>,
+                 source: &str,
+                 mapped: Option<&Path>,
+                 number: usize| {
+        let before = fixture.saved_files();
+        let output = success(
+            fixture
+                .command()
+                .current_dir(cwd)
+                .arg("resolve")
+                .args(selection)
+                .arg("--json")
+                .output()
+                .unwrap(),
+        );
+        assert!(!output.contains("synthetic-access"));
+        let report: Value = serde_json::from_str(&output).unwrap();
+        assert_eq!(report["schemaVersion"], 1);
+        assert_eq!(report["globalAccount"], 1);
+        assert_eq!(report["launchDefault"], 2);
+        assert_eq!(report["source"], source);
+        assert_eq!(report["mappedDirectory"], json!(mapped));
+        assert_eq!(report["selectedAccount"]["number"], number);
+        assert_eq!(report["selectedAccount"]["loginStatus"], "present");
+        let home = if number == 1 {
+            &fixture.main
+        } else {
+            &fixture.homes[1]
+        };
+        assert_eq!(report["selectedAccount"]["home"], json!(home));
+        assert_eq!(report["codexHome"], json!(home));
+        assert_eq!(fixture.saved_files(), before);
+        let output = success(
+            fixture
+                .command()
+                .current_dir(cwd)
+                .arg("run")
+                .args(selection)
+                .output()
+                .unwrap(),
+        );
+        assert_eq!(output.lines().next(), home.to_str());
+    };
+    check(&fixture.root, None, "launchDefault", None, 2);
+    check(&project, None, "directoryMapping", Some(&project), 2);
+    check(&deep, None, "directoryMapping", Some(&child), 1);
+    check(&deep, Some("personal"), "explicit", None, 2);
+    success(fixture.run(&["disable", "1"]));
+    for action in ["resolve", "run"] {
+        let blocked = fixture
+            .command()
+            .current_dir(&deep)
+            .arg(action)
+            .output()
+            .unwrap();
+        assert_eq!(blocked.status.code(), Some(1));
+        assert!(String::from_utf8_lossy(&blocked.stderr).contains("account 1 is disabled"));
+    }
+    check(&deep, Some("default"), "explicit", None, 1);
+}
+
+#[test]
+fn resolve_describes_original_and_main_home_fallbacks() {
+    let fixture = Fixture::new("work");
+    let path = fixture.data.join("accounts.json");
+    let mut registry: Value = serde_json::from_slice(&fs::read(&path).unwrap()).unwrap();
+    registry["default"] = Value::Null;
+    for (original, source, home) in [
+        (Some(1), "originalAccount", &fixture.homes[0]),
+        (None, "mainHome", &fixture.main),
+    ] {
+        registry["originalAccount"] = json!(original);
+        write_json(&path, &registry);
+        let before = fixture.saved_files();
+        let report: Value =
+            serde_json::from_str(&success(fixture.run(&["resolve", "--json"]))).unwrap();
+        assert!(report["globalAccount"].is_null());
+        assert!(report["launchDefault"].is_null());
+        assert_eq!(report["source"], source);
+        assert_eq!(report["selectedAccount"]["number"], json!(original));
+        assert_eq!(report["codexHome"], json!(home));
+        assert_eq!(fixture.saved_files(), before);
+    }
+}
+
+#[cfg(unix)]
+#[test]
+fn resolve_handles_a_non_utf8_home_without_panicking_or_emitting_partial_json() {
+    use std::{ffi::OsString, os::unix::ffi::OsStringExt};
+    let directory = tempfile::tempdir().unwrap();
+    let main = directory.path().join(OsString::from_vec(vec![0xff]));
+    let child = Command::new(env!("CARGO_BIN_EXE_xswap"))
+        .arg("--data-dir")
+        .arg(directory.path().join("data"))
+        .arg("--codex-home")
+        .arg(main)
+        .env("HOME", directory.path())
+        .args(["resolve", "--json"])
+        .output()
+        .unwrap();
+    assert_eq!(child.status.code(), Some(1));
+    assert!(child.stdout.is_empty());
+    assert!(String::from_utf8_lossy(&child.stderr).contains("invalid UTF-8"));
+}
+
+#[cfg(unix)]
+#[test]
+fn human_reports_handle_native_paths_and_json_fails_cleanly() {
+    use std::{
+        ffi::OsString,
+        os::unix::{ffi::OsStringExt, fs::symlink},
+    };
+    let f = Fixture::new("work");
+    let physical = f.root.join(OsString::from_vec(b"physical-\xff".to_vec()));
+    fs::create_dir(&physical).unwrap();
+    let alias = f.root.join("linked");
+    symlink(&physical, &alias).unwrap();
+    fs::rename(&f.main, physical.join("main")).unwrap();
+    symlink(alias.join("main"), &f.main).unwrap();
+    write_json(&f.main.join("auth.json"), &auth(1));
+    for action in ["list", "status"] {
+        assert!(f.run(&[action]).status.success());
+        let out = f.run(&[action, "--json"]);
+        assert_eq!(out.status.code(), Some(1));
+        assert!(out.stdout.is_empty());
+        assert!(String::from_utf8_lossy(&out.stderr).contains("invalid UTF-8"));
+    }
+    let config_path = |json: bool| {
+        let mut command = Command::new(env!("CARGO_BIN_EXE_xswap"));
+        command
+            .env("HOME", &f.root)
+            .arg("--data-dir")
+            .arg(alias.join("data"))
+            .arg("--codex-home")
+            .arg(&f.main)
+            .args(["config", "path"]);
+        if json {
+            command.arg("--json");
+        }
+        command.output().unwrap()
+    };
+    let out = config_path(false);
+    assert!(out.status.success());
+    assert!(String::from_utf8(out.stdout).unwrap().contains(r"\xFF"));
+    let out = config_path(true);
+    assert_eq!(out.status.code(), Some(1));
+    assert!(out.stdout.is_empty());
+}
+
+#[cfg(unix)]
+#[test]
+fn non_utf8_backup_path_is_checked_before_creating_json_export() {
+    use std::{ffi::OsString, os::unix::ffi::OsStringExt};
+    let f = Fixture::new("work");
+    let file = f.root.join(OsString::from_vec(b"backup-\xff".to_vec()));
+    let rejected = f
+        .command()
+        .arg("export")
+        .arg(&file)
+        .arg("--json")
+        .output()
+        .unwrap();
+    assert_eq!(rejected.status.code(), Some(1));
+    assert!(rejected.stdout.is_empty());
+    assert!(!file.exists());
+    let saved = f.command().arg("export").arg(&file).output().unwrap();
+    assert!(
+        saved.status.success(),
+        "{}",
+        String::from_utf8_lossy(&saved.stderr)
+    );
+    assert!(String::from_utf8(saved.stdout).unwrap().contains(r"\xFF"));
+    let backup: Value = serde_json::from_slice(&fs::read(file).unwrap()).unwrap();
+    assert_eq!(backup["accounts"].as_array().unwrap().len(), 2);
 }

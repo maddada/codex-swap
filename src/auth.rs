@@ -2,6 +2,7 @@ use anyhow::{Context, Result, bail};
 use base64::{Engine, engine::general_purpose::URL_SAFE_NO_PAD};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
+use sha2::{Digest, Sha256};
 use std::path::Path;
 
 #[derive(Clone, Deserialize, Serialize, PartialEq, Eq)]
@@ -79,6 +80,26 @@ impl Identity {
     }
 }
 
+pub fn owner_key(identity: &Identity) -> Result<String> {
+    anyhow::ensure!(identity.has_owner(), "target has no verified owner");
+    let identity_key =
+        if let Some(user) = identity.user_id.as_deref().filter(|s| !s.trim().is_empty()) {
+            ("member", user)
+        } else {
+            (
+                "email",
+                identity
+                    .email
+                    .as_deref()
+                    .context("no saved account owner")?,
+            )
+        };
+    Ok(format!(
+        "{:x}",
+        Sha256::digest(serde_json::to_vec(&(&identity.account_id, identity_key))?)
+    ))
+}
+
 fn usable(value: Option<&str>) -> Option<&str> {
     value.filter(|value| !value.trim().is_empty())
 }
@@ -112,6 +133,11 @@ pub fn credentials(home: &Path) -> Result<(Value, Identity)> {
 }
 
 fn identity_value(value: &Value) -> Result<Identity> {
+    if let Some(timestamp) = optional_string(value, "last_refresh")? {
+        timestamp
+            .parse::<chrono::DateTime<chrono::Utc>>()
+            .map_err(|_| anyhow::anyhow!("invalid Codex last_refresh (contents omitted)"))?;
+    }
     let mode = Option::<AuthMode>::deserialize(&value["auth_mode"])
         .map_err(|_| anyhow::anyhow!("invalid Codex auth_mode (contents omitted)"))?;
     let api_key = optional_string(value, "OPENAI_API_KEY")?;

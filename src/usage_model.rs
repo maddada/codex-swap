@@ -1,50 +1,78 @@
 use crate::usage_client::Response;
 use anyhow::{Context, Result, bail};
 use chrono::{DateTime, SecondsFormat, Utc};
-use serde::Serialize;
+use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
-#[derive(Serialize)]
+#[derive(Deserialize, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct Usage {
+    #[serde(deserialize_with = "Option::deserialize")]
     pub plan: Option<String>,
+    #[serde(deserialize_with = "Option::deserialize")]
     pub allowed: Option<bool>,
+    #[serde(deserialize_with = "Option::deserialize")]
     pub limit_reached: Option<bool>,
     pub windows: Vec<Window>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub unmeasured_windows: Vec<WindowTiming>,
+    #[serde(deserialize_with = "Option::deserialize")]
     pub credits: Option<Credits>,
-    #[serde(skip_serializing_if = "Vec::is_empty")]
+    /// Account-wide count of available manual rate-limit resets.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reset_credits_available: Option<u64>,
+    /// Earliest known expiry among the available credit rows returned by Codex.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub next_known_credit_expiry_epoch_seconds: Option<i64>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub warnings: Vec<String>,
 }
 
-#[derive(Serialize)]
+#[derive(Deserialize, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct Credits {
+    #[serde(deserialize_with = "Option::deserialize")]
     pub balance: Option<f64>,
+    #[serde(deserialize_with = "Option::deserialize")]
     pub has_credits: Option<bool>,
+    #[serde(deserialize_with = "Option::deserialize")]
     pub unlimited: Option<bool>,
 }
 
-#[derive(Serialize)]
+#[derive(Deserialize, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct Window {
-    pub scope: String,
-    pub kind: &'static str,
+    #[serde(flatten)]
+    pub timing: WindowTiming,
     pub used_percent: f64,
     pub remaining_percent: f64,
-    pub window_seconds: Option<i64>,
-    pub resets_at: Option<String>,
-    pub resets_at_epoch_seconds: Option<i64>,
-    pub reset_after_seconds: Option<i64>,
+    #[serde(deserialize_with = "Option::deserialize")]
     pub pacing: Option<Pacing>,
 }
 
-#[derive(Serialize)]
+#[derive(Deserialize, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct WindowTiming {
+    pub scope: String,
+    pub kind: String,
+    #[serde(deserialize_with = "Option::deserialize")]
+    pub window_seconds: Option<i64>,
+    #[serde(deserialize_with = "Option::deserialize")]
+    pub resets_at: Option<String>,
+    #[serde(deserialize_with = "Option::deserialize")]
+    pub resets_at_epoch_seconds: Option<i64>,
+    #[serde(deserialize_with = "Option::deserialize")]
+    pub reset_after_seconds: Option<i64>,
+}
+
+#[derive(Deserialize, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct Pacing {
-    pub status: &'static str,
+    pub status: String,
     pub elapsed_percent: f64,
     pub projected_used_percent: f64,
     pub projected_remaining_percent: f64,
+    #[serde(deserialize_with = "Option::deserialize")]
     pub exhausts_in_seconds: Option<i64>,
 }
 
@@ -87,7 +115,7 @@ fn pace(used: f64, seconds: i64, reset: i64, now: i64) -> Option<Pacing> {
     };
     let eta = (100.0 - used) / (used / elapsed);
     Some(Pacing {
-        status,
+        status: status.into(),
         elapsed_percent: elapsed / seconds as f64 * 100.0,
         projected_used_percent: projected,
         projected_remaining_percent: (100.0 - projected).max(0.0),
@@ -96,16 +124,61 @@ fn pace(used: f64, seconds: i64, reset: i64, now: i64) -> Option<Pacing> {
     })
 }
 
+fn window_timing(
+    scope: &str,
+    slot: &str,
+    value: &Value,
+    now: DateTime<Utc>,
+) -> Result<WindowTiming> {
+    let seconds = integer(&value["limit_window_seconds"], "window duration")?;
+    if seconds == Some(0) {
+        bail!("Codex usage window duration must be positive");
+    }
+    let reset = match integer(&value["reset_at"], "reset time")? {
+        Some(reset) => Some(reset),
+        None => integer(&value["reset_after_seconds"], "reset duration")?
+            .map(|seconds| {
+                now.timestamp()
+                    .checked_add(seconds)
+                    .context("Codex usage reset time is too large")
+            })
+            .transpose()?,
+    };
+    let resets_at = reset
+        .map(|reset| {
+            DateTime::from_timestamp(reset, 0)
+                .map(timestamp)
+                .context("Codex usage reset time is outside the supported range")
+        })
+        .transpose()?;
+    // CDXC:AgentProviders 2026-09-06 WHY:
+    // Codex can put a sole weekly quota in primary_window, so the reported duration owns its label; missing durations stay unknown instead of inventing a five-hour window.
+    let kind = match seconds {
+        Some(18_000) => "session",
+        Some(604_800) => "weekly",
+        _ => slot,
+    };
+    Ok(WindowTiming {
+        scope: scope.to_owned(),
+        kind: kind.to_owned(),
+        window_seconds: seconds,
+        resets_at,
+        resets_at_epoch_seconds: reset,
+        reset_after_seconds: reset.map(|reset| (reset - now.timestamp()).max(0)),
+    })
+}
+
 fn windows(
     scope: &str,
     rate: &Value,
     response: Option<&Response>,
     now: DateTime<Utc>,
-) -> Result<Vec<Window>> {
+) -> Result<(Vec<Window>, Vec<WindowTiming>)> {
     if !rate.is_null() && !rate.is_object() {
         bail!("Codex usage contains an invalid rate limit");
     }
     let mut windows = Vec::new();
+    let mut unmeasured = Vec::new();
     for slot in ["primary", "secondary"] {
         let value = &rate[format!("{slot}_window")];
         if !value.is_null() && !value.is_object() {
@@ -126,60 +199,37 @@ fn windows(
             if !value["used_percent"].is_null() {
                 bail!("Codex usage contains an invalid used percentage");
             }
+            // Keep a server-reported period/reset even when its percentage is unknown.
+            // Older reports omitted these entries, including ones with unusable timing.
+            if let Ok(timing) = window_timing(scope, slot, value, now) {
+                if timing.window_seconds.is_some() || timing.resets_at.is_some() {
+                    unmeasured.push(timing);
+                }
+            }
             continue;
         };
         if !used.is_finite() || used < 0.0 {
             bail!("Codex usage contains an invalid used percentage");
         }
-        let seconds = integer(&value["limit_window_seconds"], "window duration")?;
-        if seconds == Some(0) {
-            bail!("Codex usage window duration must be positive");
-        }
-        let reset = match integer(&value["reset_at"], "reset time")? {
-            Some(reset) => Some(reset),
-            None => integer(&value["reset_after_seconds"], "reset duration")?
-                .map(|seconds| {
-                    now.timestamp()
-                        .checked_add(seconds)
-                        .context("Codex usage reset time is too large")
-                })
-                .transpose()?,
-        };
-        let resets_at = reset
-            .map(|reset| {
-                DateTime::from_timestamp(reset, 0)
-                    .map(timestamp)
-                    .context("Codex usage reset time is outside the supported range")
-            })
-            .transpose()?;
-        // CDXC:AgentProviders 2026-09-06 WHY:
-        // Codex can put a sole weekly quota in primary_window, so the reported duration owns its label; missing durations stay unknown instead of inventing a five-hour window.
-        let kind = match seconds {
-            Some(18_000) => "session",
-            Some(604_800) => "weekly",
-            _ => slot,
-        };
+        let timing = window_timing(scope, slot, value, now)?;
+        let pacing = timing
+            .window_seconds
+            .zip(timing.resets_at_epoch_seconds)
+            .and_then(|(seconds, reset)| pace(used, seconds, reset, now.timestamp()));
         windows.push(Window {
-            scope: scope.to_owned(),
-            kind,
+            timing,
             used_percent: used,
             remaining_percent: (100.0 - used).max(0.0),
-            window_seconds: seconds,
-            resets_at,
-            resets_at_epoch_seconds: reset,
-            reset_after_seconds: reset.map(|reset| (reset - now.timestamp()).max(0)),
-            pacing: seconds
-                .zip(reset)
-                .and_then(|(seconds, reset)| pace(used, seconds, reset, now.timestamp())),
+            pacing,
         });
     }
-    Ok(windows)
+    Ok((windows, unmeasured))
 }
 
 pub fn parse(response: &Response, now: DateTime<Utc>) -> Result<Usage> {
     let body = &response.body;
     let rate = &body["rate_limit"];
-    let mut all = windows("codex", rate, Some(response), now)?;
+    let (mut all, mut unmeasured_windows) = windows("codex", rate, Some(response), now)?;
     let mut warnings = Vec::new();
     if let Some(limits) = body["additional_rate_limits"].as_array() {
         for (index, limit) in limits.iter().enumerate() {
@@ -196,7 +246,10 @@ pub fn parse(response: &Response, now: DateTime<Utc>) -> Result<Usage> {
                 .map(str::to_owned)
                 .unwrap_or_else(|| format!("additional_{}", index + 1));
             match windows(&scope, &limit["rate_limit"], None, now) {
-                Ok(windows) => all.extend(windows),
+                Ok((windows, unmeasured)) => {
+                    all.extend(windows);
+                    unmeasured_windows.extend(unmeasured);
+                }
                 Err(error) => warnings.push(format!(
                     "Skipped additional_rate_limits entry {}: {error}",
                     index + 1
@@ -206,12 +259,9 @@ pub fn parse(response: &Response, now: DateTime<Utc>) -> Result<Usage> {
     } else if !body["additional_rate_limits"].is_null() {
         warnings.push("Skipped additional_rate_limits: expected an array".into());
     }
-    all.extend(windows(
-        "code_review",
-        &body["code_review_rate_limit"],
-        None,
-        now,
-    )?);
+    let (review, unmeasured) = windows("code_review", &body["code_review_rate_limit"], None, now)?;
+    all.extend(review);
+    unmeasured_windows.extend(unmeasured);
     let has_credits = body["credits"]["has_credits"].as_bool();
     let unlimited = body["credits"]["unlimited"].as_bool();
     let balance = number(&body["credits"]["balance"])
@@ -230,7 +280,20 @@ pub fn parse(response: &Response, now: DateTime<Utc>) -> Result<Usage> {
         has_credits,
         unlimited,
     });
-    if all.is_empty() && !has_credit_data && !rate.is_object() {
+    // The detail list can be omitted or capped. Only available_count is authoritative.
+    let reset_summary = &body["rate_limit_reset_credits"];
+    let reset_credits_available = reset_summary["available_count"]
+        .as_i64()
+        .and_then(|n| u64::try_from(n).ok());
+    if !reset_summary.is_null() && reset_credits_available.is_none() {
+        warnings.push("Reset credits: valid available count not reported".into());
+    }
+    if all.is_empty()
+        && unmeasured_windows.is_empty()
+        && !has_credit_data
+        && !rate.is_object()
+        && reset_credits_available.is_none()
+    {
         bail!("Codex usage API returned no recognized usage data");
     }
     Ok(Usage {
@@ -238,7 +301,12 @@ pub fn parse(response: &Response, now: DateTime<Utc>) -> Result<Usage> {
         allowed: rate["allowed"].as_bool(),
         limit_reached: rate["limit_reached"].as_bool(),
         windows: all,
+        unmeasured_windows,
         credits,
+        reset_credits_available,
+        next_known_credit_expiry_epoch_seconds: crate::reset_client::next_known_expiry(
+            reset_summary,
+        ),
         warnings,
     })
 }
@@ -269,6 +337,56 @@ mod additional_limit_regressions {
             },
             DateTime::from_timestamp(1_800_000_000, 0).unwrap(),
         )
+    }
+
+    #[test]
+    fn reset_credit_summary_uses_the_server_count_including_zero() {
+        for count in [0_u64, 3, 9_007_199_254_740_993] {
+            let usage = parse_body(json!({
+                "rate_limit_reset_credits": {"available_count": count, "credits": []}
+            }))
+            .unwrap();
+            assert_eq!(usage.reset_credits_available, Some(count));
+            let snapshot = serde_json::to_value(&usage).unwrap();
+            assert_eq!(snapshot["resetCreditsAvailable"], count);
+            assert_eq!(
+                serde_json::from_value::<Usage>(snapshot)
+                    .unwrap()
+                    .reset_credits_available,
+                Some(count)
+            );
+        }
+    }
+
+    #[test]
+    fn missing_or_malformed_reset_count_preserves_other_usage() {
+        let old =
+            parse_body(json!({"rate_limit": rate(20.0), "credits":{"balance":"18"}})).unwrap();
+        let snapshot = serde_json::to_value(&old).unwrap();
+        assert!(snapshot.get("resetCreditsAvailable").is_none());
+        assert!(
+            serde_json::from_value::<Usage>(snapshot)
+                .unwrap()
+                .reset_credits_available
+                .is_none()
+        );
+        for summary in [
+            json!(null),
+            json!({"credits": []}),
+            json!({"available_count": -1}),
+            json!({"available_count": 1.5}),
+            json!({"available_count": "4"}),
+        ] {
+            let usage = parse_body(json!({
+                "rate_limit": rate(20.0), "rate_limit_reset_credits": summary,
+                "credits": {"balance":"18"}
+            }))
+            .unwrap();
+            assert_eq!(usage.reset_credits_available, None);
+            assert_eq!(usage.windows[0].remaining_percent, 80.0);
+            assert_eq!(usage.credits.unwrap().balance, Some(18.0));
+            assert_eq!(usage.warnings.is_empty(), summary.is_null());
+        }
     }
 
     fn invalid_rates() -> Vec<Value> {
@@ -316,11 +434,11 @@ mod additional_limit_regressions {
             ("GPT-5.3-Codex-Spark", 30.0),
             ("other-model", 40.0),
         ]) {
-            assert_eq!(window.scope, scope);
+            assert_eq!(window.timing.scope, scope);
             assert_eq!(window.used_percent, used);
-            assert_eq!(window.window_seconds, Some(18_000));
-            assert_eq!(window.resets_at_epoch_seconds, Some(1_800_009_000));
-            assert_eq!(window.reset_after_seconds, Some(9_000));
+            assert_eq!(window.timing.window_seconds, Some(18_000));
+            assert_eq!(window.timing.resets_at_epoch_seconds, Some(1_800_009_000));
+            assert_eq!(window.timing.reset_after_seconds, Some(9_000));
         }
     }
 
@@ -342,9 +460,9 @@ mod additional_limit_regressions {
             .unwrap();
             assert_eq!(usage.windows.len(), 3);
             assert_eq!(usage.windows[0].used_percent, 20.0);
-            assert_eq!(usage.windows[1].scope, "healthy-one");
+            assert_eq!(usage.windows[1].timing.scope, "healthy-one");
             assert_eq!(usage.windows[1].used_percent, 30.0);
-            assert_eq!(usage.windows[2].scope, "healthy-two");
+            assert_eq!(usage.windows[2].timing.scope, "healthy-two");
             assert_eq!(usage.windows[2].used_percent, 40.0);
             assert_eq!(usage.warnings.len(), 2);
             assert!(usage.warnings[0].contains("entry 1"));
@@ -374,10 +492,41 @@ mod additional_limit_regressions {
             }
             let usage = parse_body(body).unwrap();
             assert_eq!(usage.windows.len(), 2);
-            assert_eq!(usage.windows[0].scope, "codex");
-            assert_eq!(usage.windows[1].scope, "code_review");
+            assert_eq!(usage.windows[0].timing.scope, "codex");
+            assert_eq!(usage.windows[1].timing.scope, "code_review");
             assert_eq!(usage.warnings.len(), usize::from(warns));
         }
+    }
+
+    #[test]
+    fn timed_unmeasured_core_and_model_windows_keep_resets_without_inventing_usage() {
+        let usage = parse_body(json!({
+            "rate_limit": {"primary_window": {"used_percent": null,"limit_window_seconds": 604800, "reset_after_seconds": 100}},
+            "additional_rate_limits": [
+                limit("measured", 100.0),
+                {"metered_feature": "unmeasured", "rate_limit": {"secondary_window": {"reset_after_seconds": 120}}}
+            ]
+        })).unwrap();
+        assert_eq!(usage.windows.len(), 1);
+        assert_eq!(usage.windows[0].remaining_percent, 0.0);
+        assert_eq!(usage.unmeasured_windows.len(), 2);
+        let core = &usage.unmeasured_windows[0];
+        assert_eq!(
+            (&*core.scope, &*core.kind, core.reset_after_seconds),
+            ("codex", "weekly", Some(100))
+        );
+        let model = &usage.unmeasured_windows[1];
+        assert_eq!(
+            (&*model.scope, &*model.kind, model.reset_after_seconds),
+            ("unmeasured", "secondary", Some(120))
+        );
+        let value = serde_json::to_value(usage).unwrap();
+        assert_eq!(value["windows"][0]["scope"], "measured");
+        assert!(
+            value["unmeasuredWindows"][0]
+                .get("remainingPercent")
+                .is_none()
+        );
     }
 
     #[test]
@@ -392,7 +541,7 @@ mod additional_limit_regressions {
         let scopes: Vec<_> = usage
             .windows
             .iter()
-            .map(|window| window.scope.as_str())
+            .map(|window| window.timing.scope.as_str())
             .collect();
         assert_eq!(scopes, ["additional_2", "feature", "named"]);
     }
@@ -495,7 +644,7 @@ mod credit_header_regressions {
         )
         .unwrap();
         assert_eq!(usage.windows.len(), 1);
-        assert_eq!(usage.windows[0].kind, "session");
+        assert_eq!(usage.windows[0].timing.kind, "session");
         assert_eq!(usage.windows[0].remaining_percent, 80.0);
         let credits = usage.credits.unwrap();
         assert_eq!(credits.balance, Some(12.5));

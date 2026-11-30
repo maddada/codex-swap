@@ -48,6 +48,14 @@ pub fn default_data_dir(home: &Path) -> Result<PathBuf> {
     Ok(root.join("codex-swap"))
 }
 
+/// Human-readable path that also distinguishes non-Unicode bytes and escapes control characters.
+pub fn display_path(path: &Path) -> std::borrow::Cow<'_, str> {
+    match path.to_str() {
+        Some(text) if !text.chars().any(char::is_control) => text.into(),
+        _ => format!("{path:?}").into(),
+    }
+}
+
 pub fn absolute(path: &Path) -> Result<PathBuf> {
     let path = if path.is_absolute() {
         path.to_owned()
@@ -205,10 +213,12 @@ pub fn regular(path: &Path) -> Result<()> {
 }
 
 pub fn atomic_json(path: &Path, value: &impl serde::Serialize) -> Result<()> {
-    if fs::symlink_metadata(path).is_ok() {
-        regular(path)?;
-    }
     write_json(path, value, false)
+}
+
+/// Restore the exact previous contents, including an incomplete login file.
+pub fn atomic_bytes(path: &Path, bytes: &[u8]) -> Result<()> {
+    write_private(path, false, |file| Ok(file.write_all(bytes)?))
 }
 
 /// Creates a private JSON file without replacing an existing backup.
@@ -217,6 +227,21 @@ pub fn create_json(path: &Path, value: &impl serde::Serialize) -> Result<()> {
 }
 
 fn write_json(path: &Path, value: &impl serde::Serialize, no_clobber: bool) -> Result<()> {
+    write_private(path, no_clobber, |file| {
+        serde_json::to_writer_pretty(&mut *file, value)?;
+        file.write_all(b"\n")?;
+        Ok(())
+    })
+}
+
+fn write_private(
+    path: &Path,
+    no_clobber: bool,
+    write: impl FnOnce(&mut File) -> Result<()>,
+) -> Result<()> {
+    if !no_clobber && fs::symlink_metadata(path).is_ok() {
+        regular(path)?;
+    }
     let parent = path
         .parent()
         .filter(|p| !p.as_os_str().is_empty())
@@ -230,8 +255,7 @@ fn write_json(path: &Path, value: &impl serde::Serialize, no_clobber: bool) -> R
         crate::platform::own_new(temp.path())?;
         crate::platform::private_permissions(temp.path(), false)?;
     }
-    serde_json::to_writer_pretty(&mut temp, value)?;
-    temp.write_all(b"\n")?;
+    write(temp.as_file_mut())?;
     temp.as_file().sync_all()?;
     #[cfg(test)]
     test_faults::check(path, test_faults::Point::BeforeCommit)?;

@@ -16,6 +16,7 @@ path = "src/main.rs"
 anyhow = "1"
 base64 = "0.22"
 clap = { version = "4", features = ["derive", "env"] }
+crossterm = { version = "0.28.1", default-features = false, features = ["bracketed-paste", "events", "windows"] }
 fs2 = "0.4"
 libc = "0.2"
 serde = { version = "1", features = ["derive"] }
@@ -25,6 +26,8 @@ tempfile = "3"
 toml = "0.8"
 reqwest = { version = "0.12", default-features = false, features = ["blocking", "json", "rustls-tls"] }
 chrono = { version = "0.4", default-features = false, features = ["clock"] }
+chrono-tz = { version = "0.10", default-features = false }
+unicode-width = "0.2"
 
 [target.'cfg(windows)'.dependencies]
 windows-sys = { version = "0.61", features = ["Win32_Foundation", "Win32_Security", "Win32_Security_Authorization", "Win32_System_Threading", "Win32_Storage_FileSystem", "Win32_System_Console", "Win32_System_JobObjects", "Win32_UI_Shell", "Win32_System_Com"] }

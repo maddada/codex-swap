@@ -11,7 +11,6 @@ pub fn ensure_codex_stopped(configured_binary: &OsStr, stop: StopCodex) -> Resul
     let pids = codex_pids(configured_binary)?;
     super::codex_blockers::clear(
         &pids,
-        &pids,
         stop,
         "must be closed before the global Codex login changes",
         || codex_pids(OsStr::new(configured)),

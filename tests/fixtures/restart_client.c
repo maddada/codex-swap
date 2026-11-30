@@ -1,0 +1,92 @@
+/* Disposable native Codex stand-in for scripts/test_restart_sessions.py.
+ * It runs exclusively in the test's private PID namespace and temporary homes. */
+#include <fcntl.h>
+#include <signal.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include <sys/file.h>
+#include <unistd.h>
+
+static void fail(const char *what) {
+    perror(what);
+    exit(2);
+}
+
+static void path_from_file(const char *file, char *buf, size_t size) {
+    FILE *input = fopen(file, "r");
+    if (!input || !fgets(buf, size, input))
+        fail(file);
+    buf[strcspn(buf, "\n")] = '\0';
+    fclose(input);
+}
+
+static void ignore_first_term(int sig) {
+    signal(sig, SIG_DFL);
+}
+
+static void start_tool(void) {
+    pid_t child = fork();
+    if (child < 0)
+        fail("fork tool");
+    if (child == 0) {
+        if (setsid() < 0) _exit(2);
+        execl("/bin/sleep", "sleep", "120", (char *)NULL);
+        _exit(127);
+    }
+    FILE *out = fopen("tools", "a");
+    if (!out) fail("record tool");
+    fprintf(out, "%ld\n", (long)child);
+    fclose(out);
+}
+
+int main(int argc, char **argv) {
+    const char *home = getenv("CODEX_HOME");
+    char id[64], relative[512], path[4096];
+    path_from_file("session.id", id, sizeof(id));
+    path_from_file("rollout.path", relative, sizeof(relative));
+    if (!home || !isatty(0) || !isatty(1) || !isatty(2))
+        return 2;
+    if (access("fail-resume", F_OK) == 0)
+        return 17;
+    if (access("keep-tool", F_OK) == 0)
+        start_tool();
+    if (unlink("ignore-first-term") == 0)
+        signal(SIGTERM, ignore_first_term);
+    if (access("untracked", F_OK) != 0) {
+        snprintf(path, sizeof(path), "%s/state_5.sqlite", home);
+        if (open(path, O_RDWR | O_CREAT, 0600) < 0)
+            fail("sqlite state");
+        snprintf(path, sizeof(path), "%s/%s", home, relative);
+        if (open(path, O_WRONLY | O_APPEND) < 0)
+            fail("rollout");
+        snprintf(path, sizeof(path), "%s/thread-writer-locks/%s.lock", home, id);
+        int lock = open(path, O_RDWR | O_CREAT, 0600);
+        if (lock < 0 || flock(lock, LOCK_EX | LOCK_NB) < 0)
+            fail("thread writer lease");
+    }
+    int resume = access("started", F_OK) == 0;
+    FILE *report = fopen(resume ? "resumed.tmp" : "started.tmp", "w");
+    if (!report)
+        fail("write test observation");
+    snprintf(path, sizeof(path), "%s/auth.json", home);
+    FILE *auth = fopen(path, "r");
+    char data[4096] = {0};
+    if (!auth || !fread(data, 1, sizeof(data) - 1, auth))
+        fail("read fixture credentials");
+    fclose(auth);
+    const char *owner = strstr(data, "\"demo-alpha\"") ? "alpha" :
+                        strstr(data, "\"demo-beta\"") ? "beta" : "unknown";
+    FILE *env = fopen("environment", "w");
+    if (!env) fail("record environment");
+    fprintf(env, "%s\n%s\n", getenv("VIRTUAL_ENV") ? getenv("VIRTUAL_ENV") : "",
+            getenv("PATH") ? getenv("PATH") : "");
+    fclose(env);
+    fprintf(report, "%ld\n%s\n%s\n", (long)getpid(), home, owner);
+    for (int i = 1; i < argc; ++i)
+        fprintf(report, "%s\n", argv[i]);
+    fclose(report);
+    if (rename(resume ? "resumed.tmp" : "started.tmp", resume ? "resumed" : "started") != 0)
+        fail("publish test observation");
+    for (;;) pause();
+}

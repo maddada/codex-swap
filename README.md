@@ -48,7 +48,7 @@ Install or upgrade the native executable with one command:
 irm https://github.com/maddada/codex-swap/releases/latest/download/install.ps1 | iex
 ```
 
-The installer selects x64 or ARM64, verifies the archive against the release’s SHA-256 checksums and installs the executable, `LICENSE` and `THIRD_PARTY_NOTICES.md` to `%LOCALAPPDATA%\Programs\codex-swap`, adding it to your user PATH. Upgrades replace the executable and notices together, restoring the previous files if replacement fails. No Cargo or administrator access is needed for installation. Open a new terminal afterward. `xswap upgrade` runs the same installer for the directory containing your current executable.
+The installer selects x64 or ARM64, verifies the archive against the release’s SHA-256 checksums and installs the executable, `LICENSE` and `THIRD_PARTY_NOTICES.md` to `%LOCALAPPDATA%\Programs\codex-swap`, adding it to your user PATH. Upgrades replace the executable and notices together, restoring the previous files if replacement fails. No Cargo or administrator access is needed for installation. Open a new terminal afterward. `xswap upgrade` runs the installer for the current executable’s directory and preserves your PATH settings. Automatic cleanup recognises retired installs by their installation marker and file list. Unmarked backups from older releases are retained.
 
 Managed accounts share configuration through symbolic links. Enable **Windows Developer Mode** (or grant your account the Create symbolic links privilege) before creating or importing managed accounts or enabling shared history. Existing adopted homes can run without shared links. npm’s `codex.cmd` launcher is supported. Windows batch launchers use Rust’s batch-file handling through `cmd.exe`, which can reject special-character or multiline arguments. Use a native `codex.exe` via `--codex-bin` for those prompts.
 
@@ -144,6 +144,33 @@ Email selection is case-insensitive. If the same email belongs to multiple works
 
 Aliases are 1-64 ASCII letters, digits, dots, hyphens or underscores. They cannot start with a hyphen, be a number or be `default`; aliases are unique regardless of case. To repair an older alias beginning with a hyphen, use its slot number: `xswap rename 2 work-team`.
 
+## Interactive account dashboard
+
+Run `xswap` or `xswap tui` in a terminal. Each account shows its slot, email, alias and status on one line when space permits. **Reset vouchers** is the number of manual resets available to that account. Beside each quota bar, **Quota refills in** shows the time until that allowance recovers automatically, followed by the scheduled Pacific time (PST/PDT). A question mark means the service did not report the value. The live countdown updates locally. Saved snapshots show the time remaining when each account was read. Choose **Switch account** to open the full-screen account picker. Click any line of the account’s block, or use the arrow keys and **Enter**. The confirmation starts on **Cancel**. Select **Confirm switch** to set the main login and launch default. **Esc** returns one screen. **Run Codex** opens the same kind of picker for a single launch. [Switch account preview](docs/dashboard-switch.png)
+
+On Linux, choose **Run restartable Codex** to start a session with shared conversation history. When you want to move saved sessions to another account, open **Switch account** in a separate terminal and confirm the sessions shown. Click **[I] Details** or press **I** on the dashboard to read and copy the full result, including recovery or attach commands.
+
+Open **Watch accounts** for a full-screen view of remaining quota, model-specific windows, reset times and individual errors. Use the arrow keys or click an account to highlight its readings. **PgUp/PgDn** scrolls through long accounts. The dashboard reads quotas once on open. Press **R** to reload the registry and fetch fresh usage, or **Esc** to go back. Both shortcuts are also clickable in the footer. Under **Theme**, choose **Graphite** or **Tide** for this visit. [Watch screen preview](docs/dashboard-watch.png)
+
+**Reset…** shows each account’s banked reset count and earliest known credit expiry. Select an account to see individual expirations in Pacific time, countdowns, natural quota recovery and a preview of what the current rules would do. **Choose a reset credit…** lets you review and confirm a single redemption. The service can return only a count or a partial list. A saved usage snapshot opens a read-only view.
+
+**Automatic reset settings…** applies to one account. The default is **Off**. Choose **Notify only** to see decisions or **Auto-redeem** to allow spending. The default low-quota rule waits until a supported main allowance has **1% or less** remaining. Select **0%** to wait for exhaustion. The optional expiry rule watches the last hour of a credit’s life and uses the same quota threshold. With 7% left, an expiring credit can trigger a reminder. Automatic redemption also waits when the depleted allowance naturally recovers within 30 minutes. Eligible actions use one available credit, preferring the earliest known expiry.
+
+Start the monitor explicitly with **Start monitor here…** to watch configured accounts while that account page is open. For monitoring across TUI visits, run `xswap reset watch` in a separate terminal and stop it with **Ctrl-C**. Use `xswap reset watch --once` for a single pass. Manual and automatic redemptions both use the saved account’s login and keep its current Codex sessions running.
+
+**Monitor activity…** shows decisions and errors across the configured accounts. A credit entering its final hour can generate a reminder even when the monitor is waiting for natural recovery. If a redemption response is lost, the next eligible attempt reuses the original credit and request ID. After a confirmed redemption the monitor waits for evidence that quota recovered before using another credit. A temporary registry lock is retried in continuous mode. A one-shot check reports failure if a service error prevents it from evaluating an enabled rule.
+
+**Add account** can save the current main-home login or open Codex’s sign-in flow. Saving the main login also makes its slot the launch default, as with `xswap add`. **Disable / enable account** changes eligibility for implicit launches. **Remove account** asks for confirmation, forgets the registration and its directory mappings, and retains the credential and history files in that account’s home. After these actions, the menu shows the result and reloads the account list.
+
+```sh
+python3 scripts/demo_workflows.py --ui        # isolated Linux/macOS demo with synthetic quotas
+xswap tui --from-json "$HOME/xswap-usage.json"       # display saved quotas for matching registered owners
+```
+
+![Account dashboard showing sample quota windows and account actions](docs/dashboard.png)
+
+With `--from-json`, refresh rereads the file. Account actions still use the selected registry. The demo supplies its own registry, credentials and Codex executable.
+
 ## Run, resume and fork
 
 ```sh
@@ -153,6 +180,8 @@ xswap run 2 --share-history -- resume SESSION_ID
 xswap run work --share-history -- fork SESSION_ID
 xswap run user@example.com --share-history -- --model MODEL "Your prompt"
 ```
+
+Use `xswap run --pick` to choose an enabled saved account by slot for a single launch. For example, `xswap run --pick --share-history -- resume SESSION_ID` passes the specified conversation to Codex. The picker uses the local registry, overrides directory mappings for this run and leaves the global login and saved launch default in place. It requires terminal input and stderr. Press Enter on an empty line or Ctrl-C to cancel. Scripts can pass a slot or alias directly.
 
 Everything after `--` is passed as individual arguments to Codex. Unix and native Windows `.exe` launches do not use a shell; Windows `.cmd`/`.bat` launchers have the batch-file limitations described above. xswap preserves the working directory, terminal and Codex exit status. On Windows, Codex and its descendants are tied to the launcher’s lifetime: closing or killing xswap ends that spawned process tree. It does not add permission-bypass flags. If you want those, put them in your own wrappers:
 
@@ -167,7 +196,7 @@ Account selection removes inherited `OPENAI_API_KEY`, `CODEX_API_KEY`, `CODEX_AC
 
 ## Switch the global Codex login
 
-Exit existing Codex sessions, then switch:
+Switch the global login from a separate terminal:
 
 ```sh
 xswap switch work
@@ -181,7 +210,26 @@ xswap --switch-to 1            # cswap-compatible spelling
 
 `switch` saves the latest outgoing main-home credentials before restoring the selected account into the main home’s regular `auth.json`. It also sets the saved default for future `xswap run` launches. Self-switching keeps the live credentials, including refreshes Codex has already performed. The command does not create an auth symlink or refresh tokens itself.
 
-Existing Codex processes cache authentication. Before replacing the global login, xswap conservatively refuses while it detects a running Codex process for your user, including independently launched Codex sessions and sessions using another account home. In a terminal xswap lists those processes and offers to end them; `--stop-codex` ends them without asking, and `XSWAP_STOP_CODEX=never` always refuses instead. Restart Codex after switching. The check detects existing processes, but a new external launch does not share xswap’s lock. Keep Codex closed until `add` or `switch` finishes so it cannot write cached credentials during the operation.
+Existing Codex processes cache authentication. Before replacing the global login, xswap checks for all running Codex processes owned by your user, including independent launches and other account homes. On Linux an interactive switch offers to restart eligible sessions. To close all blocking Codex processes without resuming them, pass `--stop-codex`. This option skips the interactive prompt. Keep new Codex launches closed until the switch finishes, since external programs do not share xswap’s registry lock.
+
+### Restart the verified sessions under the new login (Linux)
+
+In the dashboard, select **Run restartable Codex...** and pick the account for each project terminal. This enables conversation-history sharing with the main Codex home for that account. The CLI equivalents are:
+
+```sh
+# In each project terminal:
+xswap run personal --restartable
+# From a separate terminal, once your sessions have saved conversations:
+xswap switch work --restart-sessions
+```
+
+An ordinary interactive switch, including the dashboard’s **Switch account** action, also offers a restart when all sessions qualify. The prompt lists process IDs, conversation UUIDs and working directories. Finish any active command and save work before confirming. A restart interrupts the current turn and opens each saved conversation at its last persisted point. Running tools and unsent messages must be handled in the resumed session.
+
+Restart requires Linux, tmux and an interactive Codex session with a saved thread in the shared history. Use `--restartable` for launches from a shell. Dedicated terminal session leaders can also qualify. Before stopping the group, xswap verifies each process’s terminal, session writer lock, open transcript and shared state. Background services, private histories, unsupported launch options and unsaved threads can block the restart. If any process cannot be verified, xswap leaves the group running. `XSWAP_STOP_CODEX=never` also refuses a restart while Codex is running.
+
+macOS and Windows retain the existing process guard and manual resume flow.
+
+Each conversation resumes in its own tmux window with the selected account, its original UUID and project directory. A terminal launched with `--restartable` reconnects to its own window automatically. For a directly launched, eligible terminal, use the printed tmux attach command. Further switches reuse these windows and keep their clients attached. xswap checks each resumed writer and the original managed terminal connection separately. Each resumed project keeps its own tool search path and supported Python, Conda, Node, Rust, Go, Java and Ruby environment settings. Sessions started with an older xswap that predates the supervisor protocol need one manual restart to opt in. Before stopping the first process, xswap prints the path to a private recovery file containing the session IDs and directories. If a switch or launch fails, run `xswap status` to check the active account and use the printed command to inspect the windows.
 
 On Windows, the Codex desktop app must also exit completely before a global switch. Recent Microsoft Store builds run as `ChatGPT.exe` inside the `OpenAI.Codex` package; xswap checks that package path to distinguish Codex from the separate ChatGPT app. Run the switch from an external PowerShell window, then reopen Codex desktop and start new CLI sessions:
 
@@ -210,6 +258,15 @@ xswap run                          # choose the mapping for this directory
 xswap unmap ~/projects/company/personal-tool
 ```
 
+To see which home a launch would use from the current directory:
+
+```sh
+xswap resolve
+xswap resolve work --json
+```
+
+`resolve` uses the same offline selection as `run`. The report separates the slot matching the global login (`globalAccount`) from the saved default slot (`launchDefault`), the mapping actually used (`mappedDirectory`), and the resulting `selectedAccount` and `codexHome`. A null global slot means xswap could not match the main login to a registration. A null selected account means Codex would use the main home directly. `source` is `explicit`, `directoryMapping`, `launchDefault`, `originalAccount`, or `mainHome`. Selection is a snapshot. At launch, xswap checks the credentials, leases, settings and history links again as needed.
+
 A mapping applies to its directory and all subfolders. The nearest mapped ancestor wins. Paths are canonicalized, so a symlink to the same project uses the same mapping. Omit the directory in `map ACCOUNT` or `unmap` to use the current directory. `unmap` removes only the exact directory’s mapping; removing a nested mapping reveals its parent’s mapping again.
 
 Selection order is an explicit `xswap run ACCOUNT`, then the nearest directory mapping, then the saved global default. `xswap run default` explicitly chooses the saved original account. `status` reports the installed main-home login; `switch` updates it and the saved launch default. Mapping `default` requires the original account to be saved first with `xswap add`.
@@ -222,10 +279,15 @@ Mappings stay attached to their account when you rename aliases or move/swap slo
 xswap usage                        # saved global default
 xswap usage work
 xswap usage --all
+xswap usage --all --compact          # one line per account, including each reported scope and reset
 xswap usage --all --json
 ```
 
-Usage reports each available Codex quota window’s percentage used and remaining, duration, reset timestamp and time until reset. It also includes additional model-specific or code-review windows and extra-use credits when the service reports them. A weekly window is identified by its reported duration even when Codex sends it in the primary slot.
+Usage reports each available Codex quota window’s percentage used and remaining, duration, reset timestamp and time until reset. It also includes additional model-specific or code-review windows and extra-use credits when the service reports them. The optional JSON field `usage.resetCreditsAvailable` gives the number of manual reset credits available to that account. A weekly window is identified by its reported duration even when Codex sends it in the primary slot.
+
+In the compact view, the status comes from the account-wide `allowed` and `limitReached` flags. A model window can be exhausted while the account still reports `allowed`. Each window shows its scope, period, remaining percentage and reset timestamp. A question mark indicates a missing value. If Codex reports timing without a percentage, the window retains its timing and appears in the optional JSON array `usage.unmeasuredWindows`. Account errors stay on their own rows.
+
+To inspect a previous reading offline, save the snapshot outside your checkout. On macOS or Linux, run `(umask 077; xswap usage --all --json > "$HOME/xswap-usage.json")`, then `xswap usage --compact --from-json "$HOME/xswap-usage.json"`. The snapshot view shows the fetch time of each row and preserves the recorded errors and exit status. From a source checkout, try `xswap usage --compact --from-json tests/fixtures/usage-v1.json` for a two-account example without any local logins.
 
 Malformed optional model limits are skipped while healthy core and supplementary windows remain available. Console output shows a warning, and JSON includes `usage.warnings` when supplementary data was skipped. Warnings identify the field or entry number and validation failure without including response contents. A missing or null `additional_rate_limits` field produces no warning; malformed core quotas still fail the account report.
 
@@ -249,10 +311,10 @@ Renaming, enabling, disabling, moving and swapping work while that account's Cod
 ## Back up and migrate accounts
 
 ```sh
-xswap export accounts-backup.json
-xswap export work-backup.json --account work
-xswap import accounts-backup.json
-xswap import accounts-backup.json --remap-slots
+xswap export "$HOME/accounts-backup.json"
+xswap export "$HOME/work-backup.json" --account work
+xswap import "$HOME/accounts-backup.json"
+xswap import "$HOME/accounts-backup.json" --remap-slots
 ```
 
 **Backups contain plaintext login credentials.** xswap creates a new private JSON file and refuses to overwrite an existing file. Keep backups private and transfer them securely. The backup includes account credentials, aliases, slot numbers, enabled state, history-sharing preferences and the selected default. It excludes conversation history, configuration files, directory mappings and machine-local paths.
@@ -286,7 +348,7 @@ New login and reauthentication copy configs independently and resolve these file
 | `thread-writer-locks/` | One active writer per conversation across accounts |
 | SQLite state directory | Thread discovery and related persistent state |
 
-The SQLite directory is selected through Codex's `sqlite_home` configuration, keeping databases and their WAL/SHM files together. If the main `config.toml` specifies `sqlite_home`, xswap uses it; otherwise it uses the main Codex home. Paths expand bare `~` and `~/...` against the user home (`~\...` is also supported on Windows, using its native profile directory); other relative paths resolve against the main Codex home. `.` and `..` are normalized without creating the destination. An inherited `CODEX_SQLITE_HOME` is not used as the sharing anchor. Account credentials, logs and account-local runtime state remain in their account home. History sharing is remembered once enabled.
+The SQLite directory is selected through Codex's `sqlite_home` configuration, keeping databases and their WAL/SHM files together. If the main `config.toml` specifies `sqlite_home`, xswap uses it; otherwise it uses the main Codex home. Paths expand bare `~` and `~/...` against the user home (`~\...` is also supported on Windows, using its native profile directory); other relative paths resolve against the main Codex home. `.` and `..` are normalized without creating the destination. An inherited `CODEX_SQLITE_HOME` is not used as the sharing anchor. Account credentials, logs and account-local runtime state remain in their account home. An explicit opt-in is saved for that account even while its login uses the main home. If xswap detects shared history links left by a previously interrupted setup on an account marked private, run with `--share-history` to finish setup or restore the private history before launching.
 
 Enable sharing when adding an account, before it creates private history. If an adopted or previously private home already contains history at these paths, xswap refuses to overwrite it. Preserve and merge that history explicitly before linking it, or keep that home private. Existing links must point to the chosen main home. xswap also refuses divergent config files or links rather than erasing them. If a Codex operation replaces a shared symlink with a real file, preserve/merge that file before the next shared launch; xswap detects the divergence.
 
@@ -332,9 +394,13 @@ xswap purge --yes
 
 Original and adopted Codex homes, and the targets of shared settings/history links, remain intact. Purge refuses if a cleanup directory overlaps an original/adopted home, or an account/sign-in has a live xswap lease. Staging must be owned real directories inside the private data root; links and invalid candidates cause an error. Sign-in staging stays leased through credential saving; interrupted launchers retain that lease in their Unix child, and Windows terminates the child with the launcher.
 
+Purge confirms before stopping any process. It retires the managed account tree and registry together. Opening the registry restores an interrupted preparation. If physical deletion fails after the purge has committed, the error identifies the private directory still awaiting cleanup. Correct the reported filesystem error and retry purge.
+
 Before deletion, staging is moved into a fresh private quarantine and its captured filesystem identity is verified there. A changed object or cleanup failure is retained at the reported quarantine path for manual recovery, and a remaining quarantine stops subsequent purge attempts. This narrows replacement races at the original staging path; advisory leases and private quarantine do not defend against hostile code running as the same OS user and mutating the quarantine itself.
 
-JSON preserves `managedHomesRemoved` and reports staging separately as `loginStagingHomesRemoved`. Advisory lock files remain so concurrent processes keep using the same locks. The installed executable is retained; use Homebrew or your installer directory to uninstall it separately.
+Purge removes completed reset journals, the monitor’s last-check status and recognized restart recovery lists. Stop the reset monitor and let in-flight redemptions finish before purging. A journal for an unresolved redemption keeps the request ID needed if you register the same owner again. The completion report lists its path and any history files whose format could not be verified.
+
+JSON includes `managedHomesRemoved`, `loginStagingHomesRemoved`, `historyFilesRemoved`, `retainedResetJournals` and `unrecognizedHistoryFiles`. Advisory lock files remain so concurrent processes keep using the same locks. Uninstall the executable separately through Homebrew or your installer directory.
 
 ## JSON interface for integrations
 
@@ -375,7 +441,7 @@ Every response has `schemaVersion: 1`. `list` contains `accounts`; `add` contain
 
 xswap follows Codex's authentication-mode precedence: explicit `chatgpt` permits stored credentials for other modes, but a missing/null mode with a non-null API key, personal access token, or Bedrock credential is rejected. Legacy ChatGPT files with missing/null mode and missing/null material for those other modes remain supported. `list` marks incompatible saved snapshots `invalid_credentials`. Incompatible main-home authentication makes `status` and `switch` return an authentication error. Use `xswap login <slot-or-alias>` to sign in with the registered ChatGPT identity. Credentials and account metadata stay in place until a verified login succeeds.
 
-`usage` performs an on-demand request. xswap runs no daemon or proxy and does not automatically switch accounts near quota limits. Continuous polling and automatic switching policy can remain in a consuming application such as gxserver. A consumer switches a session by stopping that session at an appropriate point, then launching the chosen account with `resume` and the same session ID.
+`usage` reads on demand. Add `--json --credit-expiry` to include the earliest reported expiry of an available reset credit. The optional reset monitor runs only when explicitly started. Account switching remains manual in xswap. A consuming application such as gxserver can switch a session by stopping it at an appropriate point and launching the chosen account with `resume` and the same session ID.
 
 ## Storage and authentication scope
 
