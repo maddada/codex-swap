@@ -3,6 +3,7 @@
 from contextlib import contextmanager
 import base64
 import errno
+import faulthandler
 import fcntl
 import json
 import os
@@ -10,6 +11,7 @@ from pathlib import Path
 import pty
 import re
 import select
+import signal
 import struct
 import subprocess
 import sys
@@ -26,8 +28,42 @@ def own_terminal():
     fcntl.ioctl(0, termios.TIOCSCTTY, 0)
 
 
+def run_terminal_child(argv):
+    # Darwin revokes the slave when its controlling session leader exits. Keep
+    # the session alive while the command runs and check its terminal modes here.
+    fcntl.ioctl(0, termios.TIOCSCTTY, 0)
+    original = termios.tcgetattr(0)
+    signal.signal(signal.SIGINT, lambda *_: None)  # The command gets the default on exec.
+    status = subprocess.run(argv).returncode
+    if termios.tcgetattr(0) != original:
+        print("command left its terminal modes changed", file=sys.stderr, flush=True)
+        return 125
+    if os.isatty(1):
+        termios.tcdrain(1)
+    return status if status >= 0 else 128 - status
+
+
+def terminal_command(argv, **kwargs):
+    if sys.platform == "darwin":
+        return subprocess.Popen([sys.executable, __file__, "--terminal-child", *argv],
+                                start_new_session=True, **kwargs)
+    return subprocess.Popen(argv, preexec_fn=own_terminal, **kwargs)
+
+
+def stop_terminal(child):
+    if child.poll() is None:
+        # Also terminate the command being driven by the test session leader.
+        try:
+            os.killpg(child.pid, signal.SIGKILL)
+        except ProcessLookupError:
+            pass
+
+
 class Accounts(unittest.TestCase):
     def setUp(self):
+        if os.environ.get("CI"):
+            faulthandler.dump_traceback_later(120, exit=True)
+            self.addCleanup(faulthandler.cancel_dump_traceback_later)
         temp = tempfile.TemporaryDirectory()
         self.addCleanup(temp.cleanup)
         root = Path(temp.name).resolve()
@@ -71,31 +107,28 @@ class Accounts(unittest.TestCase):
 class Picker(Accounts):
     def prompt(self, answer, while_waiting=None):
         master, slave = pty.openpty()
-        self.addCleanup(os.close, master)
         self.addCleanup(os.close, slave)
+        self.addCleanup(os.close, master)
         original = termios.tcgetattr(slave)
 
-        with subprocess.Popen([BINARY, "run", "--pick", "--", "resume", "literal --switch-to"],
-                              env=self.env, stdin=slave, stderr=slave, stdout=subprocess.PIPE,
-                              preexec_fn=own_terminal) as child:
+        with terminal_command([BINARY, "run", "--pick", "--", "resume", "literal --switch-to"],
+                              env=self.env, stdin=slave, stderr=slave, stdout=subprocess.PIPE) as child:
             try:
-                received = b""
-                deadline = time.monotonic() + 5
-                while b"Enter to cancel" not in received:
-                    ready, _, _ = select.select([master], [], [], max(0, deadline - time.monotonic()))
-                    self.assertTrue(ready, received)
-                    received += os.read(master, 4096)
-                self.assertIn(b"user=member-1", received)
-                self.assertIn(b"user=member-2", received)
+                terminal = Terminal(master)
+                terminal.wait("Enter to cancel")
+                self.assertIn(b"user=member-1", terminal.data)
+                self.assertIn(b"user=member-2", terminal.data)
                 if while_waiting:
                     while_waiting()
                 os.write(master, answer)
                 out, _ = child.communicate(timeout=5)
-                self.assertEqual(termios.tcgetattr(slave), original)
+                if sys.platform == "darwin":
+                    self.assertNotEqual(child.returncode, 125, "terminal modes were not restored")
+                else:
+                    self.assertEqual(termios.tcgetattr(slave), original)
                 return child.returncode, out.decode().splitlines()
             finally:
-                if child.poll() is None:
-                    child.kill()
+                stop_terminal(child)
 
     def test_select_and_cancel(self):
         before = self.saved.read_bytes()
@@ -309,14 +342,14 @@ class Dashboard(Accounts):
     @contextmanager
     def screen(self, *args, width=100, height=25):
         master, slave = pty.openpty()
-        self.addCleanup(os.close, master)
         self.addCleanup(os.close, slave)
+        self.addCleanup(os.close, master)
         fcntl.ioctl(slave, termios.TIOCSWINSZ, struct.pack("HHHH", height, width, 0, 0))
         original = termios.tcgetattr(slave)
         env = dict(self.env, TERM="xterm-256color")
         env.setdefault("HTTPS_PROXY", "http://127.0.0.1:9")
-        with subprocess.Popen([BINARY, *args], env=env, stdin=slave, stderr=slave,
-                              stdout=slave, preexec_fn=own_terminal) as child:
+        with terminal_command([BINARY, *args], env=env, stdin=slave, stderr=slave,
+                              stdout=slave) as child:
             terminal = Terminal(master)
             try:
                 terminal.wait("Switch account...")
@@ -330,12 +363,14 @@ class Dashboard(Accounts):
                 while terminal.read(0):
                     pass
                 self.output = bytes(terminal.data)
-                self.assertEqual(termios.tcgetattr(slave), original)
+                if sys.platform == "darwin":
+                    self.assertNotEqual(child.returncode, 125, "terminal modes were not restored")
+                else:
+                    self.assertEqual(termios.tcgetattr(slave), original)
                 for restore in (b"\x1b[?1049l", b"\x1b[?1006l", b"\x1b[?25h"):
                     self.assertIn(restore, self.output)
             finally:
-                if child.poll() is None:
-                    child.kill()
+                stop_terminal(child)
 
     def test_click_account_and_run(self):
         before = self.saved.read_bytes()
@@ -1363,5 +1398,7 @@ class Dashboard(Accounts):
 
 
 if __name__ == "__main__":
+    if sys.argv[1:2] == ["--terminal-child"]:
+        sys.exit(run_terminal_child(sys.argv[2:]))
     BINARY = Path(sys.argv.pop(1)).resolve()
     unittest.main()
