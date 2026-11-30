@@ -58,9 +58,13 @@ def stop_terminal(child):
             os.killpg(child.pid, signal.SIGKILL)
         except ProcessLookupError:
             pass
+        except PermissionError:
+            # Darwin may already be tearing down the controlling process group.
+            child.kill()
+
 
 @contextmanager
-def attached_terminal(argv, env, *, size=None, capture_stdout=False):
+def attached_terminal(argv, env, *, size=None, stdout=None):
     master, slave = pty.openpty()
     child = None
     try:
@@ -68,7 +72,7 @@ def attached_terminal(argv, env, *, size=None, capture_stdout=False):
             fcntl.ioctl(slave, termios.TIOCSWINSZ, struct.pack("HHHH", *size, 0, 0))
         original = termios.tcgetattr(slave)
         child = terminal_command(argv, env=env, stdin=slave, stderr=slave,
-                                 stdout=subprocess.PIPE if capture_stdout else slave)
+                                 stdout=slave if stdout is None else stdout)
         yield child, master, slave, original
     finally:
         failure = sys.exc_info()[1]
@@ -139,7 +143,9 @@ class Accounts(unittest.TestCase):
 class Picker(Accounts):
     def prompt(self, answer, while_waiting=None):
         argv = [BINARY, "run", "--pick", "--", "resume", "literal --switch-to"]
-        with attached_terminal(argv, self.env, capture_stdout=True) as (child, master, slave, original):
+        with tempfile.TemporaryFile() as captured, attached_terminal(
+            argv, self.env, stdout=captured
+        ) as (child, master, slave, original):
             terminal = Terminal(master)
             terminal.wait("Enter to cancel")
             self.assertIn(b"user=member-1", terminal.data)
@@ -147,7 +153,14 @@ class Picker(Accounts):
             if while_waiting:
                 while_waiting()
             os.write(master, answer)
-            out, _ = child.communicate(timeout=5)
+            # Keep draining the PTY (stderr and echoed input) while the command
+            # exits. On Darwin the controlling session can wait for that output.
+            deadline = time.monotonic() + 5
+            while child.poll() is None:
+                self.assertLess(time.monotonic(), deadline, terminal.plain()[-1200:])
+                terminal.read(0.05)
+            captured.seek(0)
+            out = captured.read()
             if sys.platform == "darwin":
                 self.assertNotEqual(child.returncode, 125, "terminal modes were not restored")
             else:
