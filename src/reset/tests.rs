@@ -303,7 +303,8 @@ fn saved_registration(root: &Path) -> (Cli, Account) {
 fn revocation_cannot_succeed_while_a_credit_is_being_submitted() -> Result<()> {
     use crate::commands::{remove_from_store, set_enabled_in_store};
     let temp = tempfile::tempdir()?;
-    let (cli, first) = saved_registration(temp.path());
+    let root = temp.path().canonicalize()?;
+    let (cli, first) = saved_registration(&root);
     let auto = Policy {
         mode: Mode::Auto,
         ..Policy::default()
@@ -335,7 +336,8 @@ fn revocation_cannot_succeed_while_a_credit_is_being_submitted() -> Result<()> {
 #[test]
 fn sidecar_preserves_legacy_registry_and_binds_opt_in_to_registration() {
     let temp = tempfile::tempdir().unwrap();
-    let (cli, first) = saved_registration(temp.path());
+    let root = temp.path().canonicalize().unwrap();
+    let (cli, first) = saved_registration(&root);
     let store = Store::open(&cli).unwrap();
     let registry = store.root.join("accounts.json");
     let sidecar = store.root.join(POLICY_FILE);
@@ -363,7 +365,7 @@ fn sidecar_preserves_legacy_registry_and_binds_opt_in_to_registration() {
     let mut bad = first.clone();
     bad.number = 2;
     bad.alias = Some("other".into());
-    bad.home = temp.path().join("other");
+    bad.home = root.join("other");
     bad.identity.as_mut().unwrap().user_id = Some("other-member".into());
     let mut store = Store::open(&cli).unwrap();
     store.data.accounts.push(bad.clone());
@@ -389,7 +391,7 @@ fn sidecar_preserves_legacy_registry_and_binds_opt_in_to_registration() {
     // slot and alias re-added with a newly created credential home.
     let mut store = Store::open(&cli).unwrap();
     let mut replacement = first.clone();
-    replacement.home = temp.path().join("new-registration");
+    replacement.home = root.join("new-registration");
     store.data.accounts[0] = replacement.clone();
     store.save().unwrap();
     drop(store);
