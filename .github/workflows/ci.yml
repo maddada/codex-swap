@@ -26,7 +26,7 @@ jobs:
         if: runner.os != 'Windows'
         timeout-minutes: 8
         run: |
-          python3 scripts/test_picker.py target/release/xswap --verbose --failfast
+          python3 scripts/test_picker.py target/release/xswap --verbose
           python3 scripts/demo_workflows.py target/release/xswap
       - name: Exercise account restarts in a private Linux process namespace
         if: runner.os == 'Linux'

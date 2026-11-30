@@ -212,27 +212,32 @@ class Terminal:
         self.since_input = len(self.data)
         os.write(self.master, value)
 
-    def frame_text(self):
+    def partial_frame(self):
+        """Most recently received bytes, including an unfinished paint, for diagnostics."""
         frame = self.data.rsplit(b"\x1b[2J", 1)[-1]
         return self.control.sub("", frame.decode(errors="replace"))
 
-    def frame_containing(self, text, *, fresh=False):
-        """A terminal read may end in the middle of a freshly painted frame."""
+    def painted_frames(self):
+        """Only inspect a redraw once the renderer has reached the footer row."""
+        footer = f"\x1b[{os.get_terminal_size(self.master).lines};".encode()
         end = time.monotonic() + 5
         while True:
-            raw = self.data[self.since_input:] if fresh else self.data
-            _, clear, current = raw.rpartition(b"\x1b[2J")
-            frame = self.control.sub("", current.decode(errors="replace")) if clear else ""
-            if text in frame:
-                return frame
+            _, clear, raw = self.data[self.since_input:].rpartition(b"\x1b[2J")
+            if clear and footer in raw:
+                yield raw.decode(errors="replace")
             if time.monotonic() >= end or not self.read(max(0, end - time.monotonic())):
-                raise AssertionError(f"Missing {text!r} in current frame: {frame}")
+                break
+
+    def frame_containing(self, text="", *, styled=False):
+        for frame in self.painted_frames():
+            plain = self.control.sub("", frame)
+            if text in plain:
+                return frame if styled else plain
+        raise AssertionError(f"No painted frame containing {text!r}: {self.partial_frame()}")
 
     def wait_focused(self, label):
         """Wait for a fresh frame with the picker's focus marker on the label's row."""
-        end = time.monotonic() + 5
-        while True:
-            frame = self.data[self.since_input:].rsplit(b"\x1b[2J", 1)[-1].decode(errors="replace")
+        for frame in self.painted_frames():
             chunks = self.position.split(frame)
             marked, labelled = set(), set()
             for y, x, contents in zip(chunks[1::3], chunks[2::3], chunks[3::3]):
@@ -243,8 +248,7 @@ class Terminal:
                     labelled.add(y)
             if marked & labelled:
                 return
-            if time.monotonic() >= end or not self.read(max(0, end - time.monotonic())):
-                raise AssertionError(f"No focus on {label!r}: {self.frame_text()}")
+        raise AssertionError(f"No focus on {label!r}: {self.partial_frame()}")
 
     def open_picker(self, action):
         # A mouse-down can repaint the home menu before mouse-up opens the
@@ -258,12 +262,10 @@ class Terminal:
             "Remove account...": "Remove which account?",
         }
         self.click(action)
-        self.wait(titles[action])
+        self.frame_containing(titles[action])
 
     def mouse_target(self, label, *, within_text=False):
-        end = time.monotonic() + 5
-        while True:
-            frame = self.data[self.since_input:].rsplit(b"\x1b[2J", 1)[-1].decode(errors="replace")
+        for frame in self.painted_frames():
             chunks = self.position.split(frame)
             cells = list(zip(chunks[1::3], chunks[2::3], chunks[3::3]))
             # A confirmation title and its button may share a label. Menu items
@@ -273,8 +275,7 @@ class Terminal:
                 offset = text.find(label)
                 if offset >= 0 and (text.strip() == label or within_text or label.startswith("slot-")):
                     return int(col) + offset, int(row)
-            if time.monotonic() >= end or not self.read(max(0, end - time.monotonic())):
-                raise AssertionError(f"Missing click target {label!r}: {self.plain()[-1000:]}")
+        raise AssertionError(f"Missing click target {label!r}: {self.partial_frame()}")
 
     def click(self, label, *, within_text=False):
         x, y = self.mouse_target(label, within_text=within_text)
@@ -312,10 +313,10 @@ def switch_in_dashboard(fixture, session_ids, *, approve):
                 click = f"\x1b[<0;{x};{y}M\x1b[<0;{x};{y}m".encode()
                 t.send(click if approve else click * 2)
                 t.wait("Restart & resume")
-                assert b"\x1b[38;5;116m" in t.data.rsplit(b"\x1b[2J", 1)[-1]
+                assert "\x1b[38;5;116m" in t.frame_containing("Restart & resume", styled=True)
                 for session_id in session_ids:
-                    assert session_id in t.frame_text(), t.frame_text()
-                assert "current turns and tools" in t.frame_text()
+                    assert session_id in t.frame_containing(), t.frame_containing()
+                assert "current turns and tools" in t.frame_containing()
                 if approve:
                     t.send(b"\x1b[B\x1b[200~ignored\r\x1b[201~")
                     t.wait_focused("Cancel")
@@ -371,13 +372,13 @@ class Dashboard(Accounts):
         env.setdefault("HTTPS_PROXY", "http://127.0.0.1:9")
         with attached_terminal([BINARY, *args], env, size=(height, width)) as (child, master, slave, original):
             terminal = Terminal(master)
-            terminal.wait("Switch account...")
+            terminal.frame_containing("Switch account...")
             self.assertIn(b"\x1b[?1049h", terminal.data)
             try:
                 yield terminal
             except Exception:
                 if os.environ.get("CI"):
-                    print("Last PTY frame:", terminal.frame_text()[-1800:], file=sys.stderr, flush=True)
+                    print("Last PTY frame:", terminal.partial_frame()[-1800:], file=sys.stderr, flush=True)
                 raise
             deadline = time.monotonic() + 5
             while child.poll() is None:
@@ -418,13 +419,13 @@ class Dashboard(Accounts):
     def test_theme_selection_and_keyboard_navigation(self):
         with self.screen() as t:
             t.wait("Switch account...")
-            original = bytes(t.data)
+            original = t.frame_containing("Switch account...", styled=True).encode()
             t.click("Theme...")
             t.wait("Tide")
-            self.assertNotIn("demo@example.test", t.frame_text())
+            self.assertNotIn("demo@example.test", t.frame_containing())
             t.click("Tide")
             t.wait("Switch account...")
-            changed = bytes(t.data[t.since_input:])
+            changed = t.frame_containing("Switch account...", styled=True).encode()
             # Graphite and Tide have different foregrounds on the focus marker.
             def marker_color(data):
                 before_marker = data.split("▌".encode())[-2]
@@ -464,7 +465,7 @@ class Dashboard(Accounts):
                 t.send(b"\x1b[F\x1b[A\r")  # Back -> second account -> its confirmation
                 t.wait(dialog)
                 t.wait("member-2")
-                self.assertIn("#2", t.frame_text())
+                self.assertIn("#2", t.frame_containing())
                 t.send(b"\r")  # The default choice is Cancel
                 t.wait(picker)
                 t.send(b"\x1b")
@@ -481,10 +482,10 @@ class Dashboard(Accounts):
                 fcntl.flock(lock, fcntl.LOCK_EX)
                 t.send(b"r")
                 t.wait("Press R to retry", timeout=10)
-                self.assertIn("watching all accounts", t.frame_text())
+                self.assertIn("watching all accounts", t.frame_containing())
             t.send(b"r")
             t.wait("R refresh")
-            self.assertNotIn("Press R to retry", t.frame_text())
+            self.assertNotIn("Press R to retry", t.frame_containing())
             t.send(b"q")
         self.assertEqual(self.exitcode, 0)
 
@@ -525,8 +526,8 @@ class Dashboard(Accounts):
             t.send(b"r")
             t.wait("Press R to retry")
             t.wait_focused("slot-2")
-            self.assertIn("32% left", t.frame_text())
-            self.assertNotIn("renamed", t.frame_text())
+            self.assertIn("32% left", t.frame_containing())
+            self.assertNotIn("renamed", t.frame_containing())
 
             for row in report["accounts"]:
                 row["number"] = 3 - row["number"]
@@ -536,7 +537,7 @@ class Dashboard(Accounts):
             t.click("R refresh", within_text=True)
             t.wait_focused("renamed")
             t.wait_focused("59% left")
-            self.assertNotIn("Press R to retry", t.frame_text())
+            self.assertNotIn("Press R to retry", t.frame_containing())
             t.send(b"q")
         self.assertEqual(self.exitcode, 0)
 
@@ -568,7 +569,7 @@ class Dashboard(Accounts):
             # Scroll the compact home below the first account, then pick a card.
             for _ in range(10):
                 t.send(b"\x1b[6~")
-                frame = t.frame_containing("Q quit", fresh=True)
+                frame = t.frame_containing("Q quit")
                 visible = re.findall(r"slot-\d+", frame)
                 if visible and "slot-1" not in visible:
                     break
@@ -582,17 +583,17 @@ class Dashboard(Accounts):
             t.wait_focused("[slot-10]")
             t.send(b"\x1b[H")
             t.wait_focused("[slot-1]")
-            frame = t.frame_containing("Esc back", fresh=True)
+            frame = t.frame_containing("Esc back")
             first_page = re.findall(r"Quota note \d+", frame)
-            self.assertTrue(first_page, t.frame_text())
+            self.assertTrue(first_page, t.frame_containing())
             t.send(b"\x1b[6~")
-            frame = t.frame_containing("Esc back", fresh=True)
+            frame = t.frame_containing("Esc back")
             second_page = re.findall(r"Quota note \d+", frame)
-            self.assertTrue(second_page, t.frame_text())
+            self.assertTrue(second_page, t.frame_containing())
             self.assertNotIn(first_page[0], second_page)
             t.wait_focused(second_page[0])
             t.send(b"\x1b[<65;8;8M")  # Wheel down within the oversized card.
-            self.assertNotIn(second_page[0], t.frame_containing("Esc back", fresh=True))
+            self.assertNotIn(second_page[0], t.frame_containing("Esc back"))
             t.send(b"\x1b[B")
             t.wait_focused("[slot-2]")
             t.send(b"q")
@@ -600,15 +601,15 @@ class Dashboard(Accounts):
             t.open_picker("Switch account...")
             t.wait("Switch to which account?")
             t.send(b"\x1b[6~")  # Page down far enough to scroll off the first card.
-            frame = t.frame_containing("Esc back", fresh=True)
+            frame = t.frame_containing("Esc back")
             visible = set(re.findall(r"slot-\d+", frame))
             self.assertTrue(visible)
             self.assertNotIn("slot-1", visible)
             t.send(b"\r")  # Reveal the hidden selection without executing it.
             t.wait("slot-1")
             t.wait("Esc back")
-            self.assertIn("Switch to which account?", t.frame_text())
-            self.assertNotIn("Confirm switch", t.frame_text())
+            self.assertIn("Switch to which account?", t.frame_containing())
+            self.assertNotIn("Confirm switch", t.frame_containing())
             t.send(b"\r")
             t.wait("Confirm switch")
             t.wait("slot-1")
@@ -794,8 +795,8 @@ class Dashboard(Accounts):
             t.click("slot-2")
             t.wait("Confirm removal")
             t.wait("Esc back")
-            self.assertNotIn("slot-1", t.frame_text())
-            self.assertNotIn("Watch accounts", t.frame_text())
+            self.assertNotIn("slot-1", t.frame_containing())
+            self.assertNotIn("Watch accounts", t.frame_containing())
             t.click("Confirm removal")
             t.wait("Removed slot 2")
             t.send(b"q")
@@ -811,8 +812,8 @@ class Dashboard(Accounts):
             t.wait("watching all accounts")
             t.send(b"\x1b[B\x1b[F\x1b[6~\r")
             t.wait("Esc back")
-            self.assertIn("No saved accounts", t.frame_text())
-            self.assertNotIn("▌", t.frame_text())
+            self.assertIn("No saved accounts", t.frame_containing())
+            self.assertNotIn("▌", t.frame_containing())
             t.click("Esc back", within_text=True)
             t.wait_focused("Watch accounts")
             t.click("Add account...")
@@ -858,7 +859,7 @@ class Dashboard(Accounts):
         with self.screen() as t:
             t.click("Add account...")
             t.wait("Save current login")
-            self.assertNotIn("demo@example.test", t.frame_text())
+            self.assertNotIn("demo@example.test", t.frame_containing())
             t.click("Save current login")
             t.wait("keyring")
             t.send(b"q")
@@ -890,7 +891,7 @@ class Dashboard(Accounts):
                         usage["windows"] = [weekly]
                 path.write_text(json.dumps(report))
                 with self.screen("tui", "--from-json", path, width=width, height=35) as t:
-                    frame = t.frame_text()
+                    frame = t.frame_containing()
                     bars = quota_line.findall(frame)
                     labels = ["?" if amount is None else f"{amount}%" for amount in amounts]
                     self.assertEqual([label for _, label in bars], labels, frame)
@@ -939,7 +940,7 @@ class Dashboard(Accounts):
 
         with self.screen("tui", "--from-json", path, width=92, height=24) as t:
             t.wait("52% left")
-            frame = t.data.rsplit(b"\x1b[2J", 1)[-1].decode()
+            frame = t.frame_containing("52% left", styled=True)
             chunks = t.position.split(frame)
             rows = {}
             for y, x, content in zip(chunks[1::3], chunks[2::3], chunks[3::3]):
@@ -957,7 +958,7 @@ class Dashboard(Accounts):
                 _, quota_y = t.mouse_target(f"{left}% left", within_text=True)
                 self.assertEqual(quota_y, identity_y + 1)
                 self.assertIn("Quota refills in ", "".join(rows[quota_y]))
-            bars = re.findall(r"7d\s*([━─]+)", t.frame_text())
+            bars = re.findall(r"7d\s*([━─]+)", t.frame_containing())
             self.assertEqual(len(bars), 2)
             self.assertEqual(len(bars[0]), len(bars[1]))
             self.assertNotEqual(bars[0], bars[1], "55% and 52% must have distinct fills")
@@ -967,12 +968,12 @@ class Dashboard(Accounts):
             self.assertFalse("".join(rows.get(second_y - 1, [])).strip(), "accounts need blank spacing")
             t.send(f"\x1b[<0;8;{second_y - 1}M\x1b[<0;8;{second_y - 1}m".encode())
             t.wait("Switch account...")
-            self.assertNotIn("watching all accounts", t.frame_text())
+            self.assertNotIn("watching all accounts", t.frame_containing())
             t.click("52% left", within_text=True)
             t.wait("watching all accounts")
             t.wait_focused("team-two@example.test")
             t.wait_focused("52% left")
-            self.assertNotIn("Refresh quotas", t.frame_text())
+            self.assertNotIn("Refresh quotas", t.frame_containing())
             _, refresh_y = t.mouse_target("R refresh", within_text=True)
             self.assertEqual(t.mouse_target("Esc back", within_text=True)[1], refresh_y)
             t.send(b"\x1b[A")
@@ -985,9 +986,9 @@ class Dashboard(Accounts):
 
         with self.screen("tui", "--from-json", path, width=46, height=13) as t:
             t.wait("team-one@example.test")
-            self.assertRegex(t.frame_text(), r"7d\s*━+─+\s*55% left")
+            self.assertRegex(t.frame_containing(), r"7d\s*━+─+\s*55% left")
             for _ in range(8):
-                if "personal" in t.frame_text():
+                if "personal" in t.frame_containing():
                     break
                 t.send(b"\x1b[6~")
                 t.wait("Switch account...")
@@ -1017,7 +1018,7 @@ class Dashboard(Accounts):
             t.wait("default")
             t.send(b"\r")
             t.wait("Switch to which account?")
-            self.assertNotIn("Confirm switch", t.frame_text())
+            self.assertNotIn("Confirm switch", t.frame_containing())
             t.send(b"\x1b[F\x1b[A")
             t.wait("备用研究")
             t.click("备用研究", within_text=True)
@@ -1073,7 +1074,7 @@ class Dashboard(Accounts):
             # The natural-reset timestamp is part of the second account's click target.
             t.click("16:20 PST", within_text=True)
             t.wait("Confirm switch")
-            self.assertIn("slot-2", t.frame_text())
+            self.assertIn("slot-2", t.frame_containing())
             t.send(b"q")
         self.assertEqual(self.exitcode, 0, self.output)
 
@@ -1085,7 +1086,7 @@ class Dashboard(Accounts):
                                    resetAfterSeconds=0)
         path.write_text(json.dumps(report))
         with self.screen("tui", "--from-json", path, width=96, height=40) as t:
-            card = t.frame_text().split("slot-2", 1)[0]
+            card = t.frame_containing().split("slot-2", 1)[0]
             self.assertIn("Reset vouchers: ?", card)
             self.assertNotIn("Reset vouchers: 0", card)
             self.assertIn("Quota refill time unknown", card)
@@ -1163,7 +1164,7 @@ class Dashboard(Accounts):
                             pass  # The child or an individual descriptor may have closed.
                     if reader is None:
                         time.sleep(0.02)
-                self.assertIsNotNone(reader, t.frame_text())
+                self.assertIsNotNone(reader, t.frame_containing())
                 with lease.open("rb") as lock:
                     exclusive = fcntl.LOCK_EX | fcntl.LOCK_NB
                     with self.assertRaises(BlockingIOError):
@@ -1198,7 +1199,7 @@ class Dashboard(Accounts):
             t.wait("Expires in 1h 0m")
             t.wait(datetime.fromtimestamp(expiry, ZoneInfo("America/Los_Angeles")).strftime("%Y-%m-%d %H:%M %Z"))
             t.wait("Back")
-            frame = t.frame_text()
+            frame = t.frame_containing()
             self.assertNotIn("Start monitor", frame)
             self.assertNotIn("Use 1 reset credit", frame)
             t.click("Back")
@@ -1371,7 +1372,7 @@ class Dashboard(Accounts):
             t.open_picker("Switch account...")
             t.wait("Switch to which account?")
             t.wait("Back")
-            cards = t.frame_text()
+            cards = t.frame_containing()
             self.assertNotIn("Switch account...", cards)
             self.assertNotIn("watching all accounts", cards)
             self.assertEqual(cards.count("demo@example.test"), 2)
@@ -1379,8 +1380,8 @@ class Dashboard(Accounts):
             # A quota line, not just the header, picks the second account.
             t.click("32% left", within_text=True)
             t.wait("Confirm switch")
-            self.assertIn("slot-2", t.frame_text())
-            self.assertNotIn("slot-1", t.frame_text())
+            self.assertIn("slot-2", t.frame_containing())
+            self.assertNotIn("slot-1", t.frame_containing())
             t.send(b"\x1b")
             t.wait("Switch to which account?")
             t.click("Back")
