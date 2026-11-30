@@ -17,7 +17,7 @@ struct Fixture(tempfile::TempDir);
 
 impl Fixture {
     fn new() -> Self {
-        let root = tempfile::tempdir().unwrap();
+        let root = tempfile::tempdir_in(env::temp_dir().canonicalize().unwrap()).unwrap();
         for dir in ["wrapper", "vendor", "data", "main", "selected"] {
             let path = root.path().join(dir);
             fs::create_dir(&path).unwrap();
