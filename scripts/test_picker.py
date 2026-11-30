@@ -22,6 +22,8 @@ import traceback
 import unittest
 
 BINARY = Path(__file__).resolve().parents[1] / "target/debug/xswap"
+GLOBAL_SWITCH = "Switch running sessions too" if sys.platform.startswith("linux") else "Switch main Codex login"
+SCOPE_TITLE = "Where should this account be used?"
 
 
 def own_terminal():
@@ -170,7 +172,7 @@ class Picker(Accounts):
     def test_select_and_cancel(self):
         before = self.saved.read_bytes()
         self.assertEqual(self.prompt(b"2\n"), (23, [str(self.second), "-c",
-                         'cli_auth_credentials_store="file"', "resume", "literal --switch-to"]))
+                         'cli_auth_credentials_store="file"', "--no-daemon", "resume", "literal --switch-to"]))
         for answer in (b"\n", b"\x04", b"invalid\n", b"999\n", b"\x03"):
             code, lines = self.prompt(answer)
             self.assertNotEqual(code, 0)
@@ -301,11 +303,45 @@ class Terminal:
                    f"\x1b[<32;{x};{y}M\x1b[<0;{x};{y}m").encode())
 
 
-def switch_in_dashboard(fixture, session_ids, *, approve):
-    """Drive the real mouse confirmation with the restart suite's isolated clients."""
+def switch_snapshot(fixture):
     from demo_workflows import demo_usage
     snapshot = fixture.root / "dashboard-quotas.json"
     snapshot.write_text(json.dumps(demo_usage(json.loads(fixture.registry.read_text())["accounts"])))
+    return snapshot
+
+
+def blocked_switch_in_dashboard(fixture, blocked_pids, *, future_only=False):
+    argv = [fixture.binary, "tui", "--from-json", switch_snapshot(fixture)]
+    with attached_terminal(argv, fixture.env, size=(30, 100)) as (child, master, slave, original):
+        t = Terminal(master)
+        t.open_picker("Switch account...")
+        t.click("beta@example.test", within_text=True)
+        t.click(GLOBAL_SWITCH)
+        t.wait("Sessions that need manual attention")
+        t.wait_focused("Back")
+        t.since_input = len(t.data)
+        fcntl.ioctl(slave, termios.TIOCSWINSZ, struct.pack("HHHH", 13, 52, 0, 0))
+        page = t.frame_containing("PgUp/PgDn")
+        seen = page
+        for _ in range(len(blocked_pids) * 4 + 4):
+            t.send(b"\x1b[6~")
+            following = t.frame_containing("PgUp/PgDn")
+            if following == page:
+                break
+            seen += following
+            page = following
+        for pid in blocked_pids:
+            assert f"PID {pid}" in seen, seen
+        t.click("New launches only" if future_only else "Back")
+        t.wait("Switch account...")
+        t.send(b"q")
+        assert child.wait(timeout=5) == 0
+        assert termios.tcgetattr(slave) == original
+
+
+def switch_in_dashboard(fixture, session_ids, *, approve):
+    """Drive the real mouse confirmation with the restart suite's isolated clients."""
+    snapshot = switch_snapshot(fixture)
     originals = [path.read_bytes() for path in (fixture.registry, fixture.main_auth)]
     master, slave = pty.openpty()
     try:
@@ -322,7 +358,7 @@ def switch_in_dashboard(fixture, session_ids, *, approve):
                 t.wait("Switch account...")
                 t.open_picker("Switch account...")
                 t.click("beta@example.test", within_text=True)
-                x, y = t.mouse_target("Confirm switch")
+                x, y = t.mouse_target(GLOBAL_SWITCH)
                 click = f"\x1b[<0;{x};{y}M\x1b[<0;{x};{y}m".encode()
                 t.send(click if approve else click * 2)
                 t.wait("Restart & resume")
@@ -469,7 +505,7 @@ class Dashboard(Accounts):
         before = self.saved.read_bytes()
         with self.screen(width=52, height=16) as t:
             for shortcut, picker, dialog in [
-                (b"s", "Switch to which account?", "Confirm global switch"),
+                (b"s", "Switch to which account?", SCOPE_TITLE),
                 (b"d", "Enable or disable which account?", "Confirm account change"),
                 (b"m", "Remove which account?", "Confirm removal"),
             ]:
@@ -622,9 +658,9 @@ class Dashboard(Accounts):
             t.wait("slot-1")
             t.wait("Esc back")
             self.assertIn("Switch to which account?", t.frame_containing())
-            self.assertNotIn("Confirm switch", t.frame_containing())
+            self.assertNotIn(GLOBAL_SWITCH, t.frame_containing())
             t.send(b"\r")
-            t.wait("Confirm switch")
+            t.wait(GLOBAL_SWITCH)
             t.wait("slot-1")
             t.send(b"\x1b")
             t.wait("Switch to which account?")
@@ -633,7 +669,7 @@ class Dashboard(Accounts):
             t.send(b"\x1b[A")  # Up lands on the final account.
             t.wait("slot-10")
             t.send(b"\r")
-            t.wait("Confirm switch")
+            t.wait(GLOBAL_SWITCH)
             t.wait("#10")
             t.send(b"q")
         self.assertEqual(self.exitcode, 0)
@@ -691,27 +727,46 @@ class Dashboard(Accounts):
             t.send(b"q")
         self.assertEqual(self.exitcode, 0)
 
-    def test_confirm_global_switch(self):
-        # Self-switch exercises a real commit while other Codex instances can stay running.
-        registry = json.loads(self.saved.read_text())
-        registry["default"] = 2
-        self.saved.write_text(json.dumps(registry))
+    def test_click_to_change_only_launch_default(self):
         before = self.saved.read_bytes()
         main_auth = Path(self.env["CODEX_HOME"], "auth.json")
         credentials = main_auth.read_bytes()
         with self.screen() as t:
             t.open_picker("Switch account...")
-            t.click("slot-1")
+            t.click("slot-2")
             t.click("Cancel")
             t.wait("Back")
             self.assertEqual(self.saved.read_bytes(), before)
-            t.click("slot-1")
-            t.click("Confirm switch")
-            t.wait("launch default set to slot 1")
-            self.assertEqual(json.loads(self.saved.read_text())["default"], 1)
+            t.click("slot-2")
+            t.click("New launches only")
+            t.wait("New launches default to slot 2")
+            t.wait("main login")
+            t.wait("launch default")
+            self.assertEqual(json.loads(self.saved.read_text())["default"], 2)
             t.click("Quit")
         self.assertEqual(self.exitcode, 0, self.output)
         self.assertEqual(main_auth.read_bytes(), credentials)
+
+    def test_switch_scope_keyboard_on_small_terminal(self):
+        main_auth = Path(self.env["CODEX_HOME"], "auth.json")
+        credentials = main_auth.read_bytes()
+        with self.screen(width=46, height=16) as t:
+            t.open_picker("Switch account...")
+            t.send(b"\x1b[B\r")
+            t.wait_focused("Cancel")
+            t.mouse_target(GLOBAL_SWITCH)
+            t.mouse_target("New launches only")
+            t.send(b"\x1b[B\x1b[B")
+            t.wait_focused("New launches only")
+            t.send(b"\x07")
+            t.wait("Switch account...")
+            self.assertEqual(json.loads(self.saved.read_text())["default"], 2)
+            self.assertEqual(main_auth.read_bytes(), credentials)
+            t.send(b"q")
+        self.assertEqual(self.exitcode, 0, self.output)
+        result = self.command("run", "--", "--version")
+        self.assertEqual(result.returncode, 23, result.stderr)
+        self.assertEqual(result.stdout.splitlines()[0], os.fsencode(self.second))
 
     def test_text_cannot_confirm_global_switch(self):
         registry = json.loads(self.saved.read_text())
@@ -723,7 +778,7 @@ class Dashboard(Accounts):
                 with self.screen() as t:
                     t.open_picker("Switch account...")
                     t.click("slot-1")
-                    t.wait("Confirm switch")
+                    t.wait(GLOBAL_SWITCH)
                     t.send(b"\x1b[B" + text + b"\r")
                     t.wait("Switch to which account?")
                     t.send(b"q")
@@ -733,15 +788,18 @@ class Dashboard(Accounts):
         with self.screen() as t:
             t.open_picker("Switch account...")
             t.click("slot-1")
-            t.wait("Confirm switch")
+            t.wait(GLOBAL_SWITCH)
             # Default focus in the confirmation menu is Cancel.
             t.send(b"\r")
             t.wait("Back")
             self.assertEqual(self.saved.read_bytes(), before)
             t.click("slot-1")
-            t.wait("Confirm switch")
-            t.send(b"\x07")
-            t.wait("launch default set to slot 1")
+            t.wait(GLOBAL_SWITCH)
+            t.send(b"\x07")  # No scope selected yet.
+            t.wait_focused("Cancel")
+            self.assertEqual(self.saved.read_bytes(), before)
+            t.send(b"\x1b[B\x1b[B\x07")
+            t.wait("New launches default to slot 1")
             self.assertEqual(json.loads(self.saved.read_text())["default"], 1)
             t.send(b"q")
 
@@ -755,7 +813,8 @@ class Dashboard(Accounts):
                 self.assertEqual(self.saved.read_bytes(), before)
 
     def test_reassigned_slot(self):
-        for action, confirm in [("Run Codex...", None), ("Switch account...", "Confirm switch"),
+        for action, confirm in [("Run Codex...", None), ("Switch account...", GLOBAL_SWITCH),
+                                ("Switch account...", "New launches only"),
                                 ("Remove account...", "Confirm removal")]:
             with self.subTest(action=action):
                 with self.screen() as t:
@@ -779,10 +838,10 @@ class Dashboard(Accounts):
         with self.screen() as t:
             t.open_picker("Switch account...")
             t.click("slot-1")
-            t.wait("Confirm switch")
+            t.wait(GLOBAL_SWITCH)
             new_login = (self.second / "auth.json").read_bytes()
             main_auth.write_bytes(new_login)
-            t.send(b"\x07")
+            t.send(b"\x1b[B\x07")
             t.wait("changed")
             t.click("[I] Details", within_text=True)
             t.wait("Press Enter to return")
@@ -793,6 +852,20 @@ class Dashboard(Accounts):
         self.assertEqual(self.exitcode, 0, self.output)
         self.assertEqual(main_auth.read_bytes(), new_login)
         self.assertEqual(self.saved.read_bytes(), registry)
+
+    def test_future_switch_rechecks_launch_default(self):
+        with self.screen() as t:
+            t.open_picker("Switch account...")
+            t.click("slot-1")
+            t.wait_focused("Cancel")
+            registry = json.loads(self.saved.read_text())
+            registry["default"] = 2
+            self.saved.write_text(json.dumps(registry))
+            t.click("New launches only")
+            t.wait("Launch default changed")
+            self.assertEqual(json.loads(self.saved.read_text())["default"], 2)
+            t.send(b"q")
+        self.assertEqual(self.exitcode, 0, self.output)
 
     def test_remove_only_unregisters_confirmed_owner(self):
         credential = self.second / "auth.json"
@@ -1031,11 +1104,11 @@ class Dashboard(Accounts):
             t.wait("default")
             t.send(b"\r")
             t.wait("Switch to which account?")
-            self.assertNotIn("Confirm switch", t.frame_containing())
+            self.assertNotIn(GLOBAL_SWITCH, t.frame_containing())
             t.send(b"\x1b[F\x1b[A")
             t.wait("备用研究")
             t.click("备用研究", within_text=True)
-            t.wait("Confirm switch")
+            t.wait(GLOBAL_SWITCH)
             t.wait("#2")
             t.send(b"q")
         self.assertEqual(self.exitcode, 0)
@@ -1086,7 +1159,7 @@ class Dashboard(Accounts):
             check_cards(t)
             # The natural-reset timestamp is part of the second account's click target.
             t.click("16:20 PST", within_text=True)
-            t.wait("Confirm switch")
+            t.wait(GLOBAL_SWITCH)
             self.assertIn("slot-2", t.frame_containing())
             t.send(b"q")
         self.assertEqual(self.exitcode, 0, self.output)
@@ -1392,7 +1465,7 @@ class Dashboard(Accounts):
             self.assertIn("82%", cards)
             # A quota line, not just the header, picks the second account.
             t.click("32% left", within_text=True)
-            t.wait("Confirm switch")
+            t.wait(GLOBAL_SWITCH)
             self.assertIn("slot-2", t.frame_containing())
             self.assertNotIn("slot-1", t.frame_containing())
             t.send(b"\x1b")

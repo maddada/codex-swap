@@ -13,6 +13,7 @@ use crate::{
     store::{Account, Store},
 };
 use anyhow::{Context, Result, ensure};
+pub(crate) use discover::BlockedSessions;
 use discover::Session;
 use std::{
     ffi::{OsStr, OsString},
@@ -202,25 +203,27 @@ impl Plan {
         if pids.is_empty() {
             return Ok(None);
         }
-        ensure!(
-            cli.stop_policy() != StopCodex::Never,
-            "Codex is running; XSWAP_STOP_CODEX=never forbids stopping it"
-        );
+        if cli.stop_policy() == StopCodex::Never {
+            return Err(BlockedSessions(
+                pids.iter()
+                    .map(|&p| discover::blocker(p, "XSWAP_STOP_CODEX=never forbids stopping it"))
+                    .collect(),
+            )
+            .into());
+        }
         ensure!(
             io::stdin().is_terminal() && io::stderr().is_terminal(),
             "switch --restart-sessions needs a terminal to confirm the sessions to interrupt"
         );
-        let handles = pids
-            .iter()
-            .map(|p| Process::pin(*p))
-            .collect::<Result<Vec<_>>>()?;
-        let sessions = discover::discover(&pids, &store.data.main_home, &bin)
-            .context("cannot resume every running Codex; no processes stopped (use --stop-codex only to close them)")?;
-        let markers = sessions
-            .iter()
-            .map(|s| supervisor::marker(&store.root, s.pid))
-            .collect::<Result<_>>()
-            .context("cannot reconnect every terminal; no processes stopped (use --stop-codex only to close them)")?;
+        let inspected = discover::inspect_group(&pids, &store.data.main_home, |history, pid| {
+            let handle = Process::pin(pid)?;
+            let session = history.session(pid, &bin)?;
+            let marker = supervisor::marker(&store.root, pid)?;
+            Ok((session, (handle, marker)))
+        })
+        .context("Restart preflight failed; no processes stopped")?;
+        let (sessions, terminals): (Vec<_>, Vec<_>) = inspected.into_iter().unzip();
+        let (handles, markers) = terminals.into_iter().unzip();
         Ok(Some(Self {
             sessions,
             handles,
@@ -349,7 +352,10 @@ impl Plan {
         let home = store.data.main_home.clone();
         let current = auth::identity(&home)?;
         let launch_default = store.data.default;
-        let target_key = owner_key(&auth::verify(&target.home, &target.identity)?)?;
+        let credential_home = store
+            .effective_account(&target, store.live_account()?.as_ref())
+            .home;
+        let target_key = owner_key(&auth::verify(&credential_home, &target.identity)?)?;
         drop(store);
 
         ensure!(
@@ -371,10 +377,10 @@ impl Plan {
         );
         launch::validate_file_store(&home)?;
         ensure!(
-            owner_key(&auth::verify(&target.home, &target.identity)?)? == target_key,
+            owner_key(&auth::verify(&credential_home, &target.identity)?)? == target_key,
             "target credentials changed; no process was stopped"
         );
-        let program = executable(&bin)?;
+        let program = crate::launcher::resolve_binary(&bin)?;
         let entries = self
             .sessions
             .iter()
@@ -471,7 +477,7 @@ impl Plan {
             }
             ensure!(
                 same_owner(&auth::identity(&home)?, &current)
-                    && owner_key(&auth::verify(&target.home, &target.identity)?)? == target_key,
+                    && owner_key(&auth::verify(&credential_home, &target.identity)?)? == target_key,
                 "account identity changed while stopping Codex; inspect the saved sessions before switching"
             );
             account_state::install_global(cli, store, &target, default, StopCodex::Never)?;

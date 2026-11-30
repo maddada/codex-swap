@@ -255,11 +255,26 @@ impl Frame {
         // Reserve room for account information even when the list of credits
         // or settings needs to scroll. Each area has its own scroll position.
         let buttons = menu_len.min(usize::from(height.saturating_sub(7) / 2).max(2));
+        Self::panel(width, height, super::Operation::Reset, menu_len, buttons)
+    }
+
+    #[cfg(target_os = "linux")]
+    pub(super) fn switch_panel(width: u16, height: u16, menu_len: usize) -> Self {
+        Self::panel(width, height, super::Operation::Switch, menu_len, menu_len)
+    }
+
+    fn panel(
+        width: u16,
+        height: u16,
+        op: super::Operation,
+        menu_len: usize,
+        buttons: usize,
+    ) -> Self {
         let first_item = height.saturating_sub(1 + buttons as u16);
         Self {
             width,
             height,
-            page: Page::Confirm(super::Operation::Reset),
+            page: Page::Confirm(op),
             snapshot: false,
             next_countdown_tick: None,
             error: None,
@@ -270,64 +285,6 @@ impl Frame {
             menu_len,
             footer_rows: 1,
         }
-    }
-
-    #[cfg(target_os = "linux")]
-    pub(super) fn restart(
-        width: u16,
-        height: u16,
-        slot: u32,
-        alias: Option<&str>,
-        sessions: &[(u32, &str, &std::path::Path)],
-    ) -> Self {
-        let mut frame = Self {
-            width,
-            height,
-            page: Page::Confirm(super::Operation::Switch),
-            snapshot: false,
-            next_countdown_tick: None,
-            error: None,
-            rows: Vec::new(),
-            top_y: 3,
-            divider: height.saturating_sub(5),
-            first_item: height.saturating_sub(3),
-            menu_len: 2,
-            footer_rows: 1,
-        };
-        if frame.fits() {
-            let alias = alias
-                .map(|s| format!(" ({})", label(s)))
-                .unwrap_or_default();
-            frame.line(
-                None,
-                2,
-                Ink::Accent,
-                &format!("Switch to account #{slot}{alias}"),
-            );
-            frame.line(
-                None,
-                2,
-                Ink::Warn,
-                "Restart interrupts current turns and tools. Unsent input is lost.",
-            );
-            frame.line(
-                None,
-                2,
-                Ink::Muted,
-                "Each session resumes its saved conversation in its original project.",
-            );
-            for (pid, uuid, cwd) in sessions {
-                frame.space();
-                frame.line(
-                    None,
-                    2,
-                    Ink::Strong,
-                    &format!("PID {pid}   {}", label(uuid)),
-                );
-                frame.line(None, 5, Ink::Muted, &label(&cwd.display().to_string()));
-            }
-        }
-        frame
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -365,7 +322,7 @@ impl Frame {
                 return f;
             }
             Page::Confirm(_) => {
-                f.first_item = height - 3;
+                f.first_item = height - menu_len as u16 - 1;
                 f.divider = f.first_item - 1;
                 return f;
             }
@@ -507,16 +464,31 @@ impl Frame {
             .alias
             .as_deref()
             .filter(|alias| email.is_some() && Some(*alias) != email);
+        let separate_default = default.is_some() && global != default;
         for (ink, raw) in [
             (Ink::Muted, alias.map(|s| format!("  [{}]", label(s)))),
             (Ink::Muted, plan.map(|s| format!("  · {}", label(s)))),
             (
                 Ink::Accent,
-                (Some(a.number) == global).then(|| "   ● active".to_owned()),
+                (Some(a.number) == global).then(|| {
+                    if separate_default {
+                        "   ● main login"
+                    } else {
+                        "   ● active"
+                    }
+                    .to_owned()
+                }),
             ),
             (
                 Ink::Muted,
-                (Some(a.number) == default).then(|| "   default".to_owned()),
+                (Some(a.number) == default).then(|| {
+                    if separate_default {
+                        "   launch default"
+                    } else {
+                        "   default"
+                    }
+                    .to_owned()
+                }),
             ),
             (Ink::Warn, (!a.enabled).then(|| "   disabled".to_owned())),
             (

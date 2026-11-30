@@ -6,7 +6,7 @@ pub use reset::show_reset;
 #[cfg(target_os = "linux")]
 mod restart;
 #[cfg(target_os = "linux")]
-pub(crate) use restart::confirm_restart;
+pub(crate) use restart::{confirm_restart, show_blocked};
 
 use crate::{dashboard_usage::Quotas, store::Account};
 use anyhow::Result;
@@ -95,6 +95,7 @@ pub struct RestartPrompt {
 pub enum Action {
     Run { index: usize, restartable: bool },
     Switch { index: usize, prompt: RestartPrompt },
+    LaunchDefault(usize),
     Toggle(usize),
     Add,
     Save,
@@ -247,6 +248,21 @@ enum Page {
     Watch,
 }
 
+#[cfg(target_os = "linux")]
+const GLOBAL_SWITCH: &str = "Switch running sessions too";
+#[cfg(target_os = "linux")]
+const GLOBAL_SCOPE: &str = "A full switch sets the main login and launch default. Review running sessions before restart and resume.";
+#[cfg(not(target_os = "linux"))]
+const GLOBAL_SWITCH: &str = "Switch main Codex login";
+#[cfg(not(target_os = "linux"))]
+const GLOBAL_SCOPE: &str =
+    "A full switch sets the main login and launch default. Close running sessions first.";
+#[cfg(unix)]
+const FUTURE_SCOPE: &str = "New launches use this default through xswap run or xswap's codex launcher. Running sessions keep their login.";
+#[cfg(not(unix))]
+const FUTURE_SCOPE: &str =
+    "New xswap run launches use this default. Running sessions keep their login.";
+
 const MENU: &[(&str, char, Page)] = &[
     ("Switch account...", 's', Page::Accounts(Operation::Switch)),
     ("Watch accounts", 'w', Page::Watch),
@@ -338,12 +354,15 @@ impl State {
             Page::Theme => ("Theme", strings(&["Graphite", "Tide", "Back"])),
             // Account cards are rendered from the registry and quota report together.
             Page::Accounts(op) => (op.title(), Vec::new()),
+            Page::Confirm(Operation::Switch) => (
+                "Where should this account be used?",
+                strings(&["Cancel", GLOBAL_SWITCH, "New launches only"]),
+            ),
             Page::Confirm(op) => {
                 let (title, confirm) = match op {
-                    Operation::Switch => ("Confirm global switch", "Confirm switch"),
                     Operation::Toggle => ("Confirm account change", "Confirm change"),
                     Operation::Remove => ("Confirm removal", "Confirm removal"),
-                    Operation::Run { .. } | Operation::Reset => unreachable!(),
+                    Operation::Run { .. } | Operation::Reset | Operation::Switch => unreachable!(),
                 };
                 (title, strings(&["Cancel", confirm]))
             }
@@ -358,7 +377,7 @@ impl State {
             .iter()
             .find(|a| Some(a.number) == self.selected_slot)?;
         let message = match op {
-            Operation::Switch => "Set main login and launch default",
+            Operation::Switch => "",
             Operation::Toggle if a.enabled => "Disable implicit selection",
             Operation::Toggle => "Enable implicit selection",
             Operation::Remove => "Forget registration; keep credentials and history",
@@ -371,7 +390,11 @@ impl State {
         if let Some(alias) = &a.alias {
             target.push(format!("[{alias}]"));
         }
-        let heading = format!("#{}   {}   ·   {message}", a.number, target.join("  "));
+        let mut heading = format!("#{}   {}", a.number, target.join("  "));
+        if !message.is_empty() {
+            heading.push_str("   ·   ");
+            heading.push_str(message);
+        }
         let owner = a.identity.as_ref().and_then(|id| {
             let ambiguous = id.email.as_ref().is_none_or(|email| {
                 accounts.iter().any(|other| {
@@ -430,11 +453,12 @@ impl State {
                     return None;
                 }
             }
-            Page::Confirm(op) if self.cursor == 1 => {
+            Page::Confirm(op) if self.cursor > 0 => {
                 let i = accounts
                     .iter()
                     .position(|a| Some(a.number) == self.selected_slot)?;
                 match op {
+                    Operation::Switch if self.cursor == 2 => Action::LaunchDefault(i),
                     Operation::Switch => Action::Switch {
                         index: i,
                         prompt: RestartPrompt {
@@ -502,6 +526,12 @@ pub fn choose(
                 if let Some(owner) = owner {
                     frame.line(None, 2, layout::Ink::Muted, &layout::label(&owner));
                 }
+                if state.page == Page::Confirm(Operation::Switch) {
+                    frame.space();
+                    frame.line(None, 2, layout::Ink::Muted, GLOBAL_SCOPE);
+                    frame.space();
+                    frame.line(None, 2, layout::Ink::Muted, FUTURE_SCOPE);
+                }
             }
         }
         state.cursor = state.cursor.min(last_item);
@@ -547,6 +577,9 @@ pub fn choose(
         };
         let hint = match state.page {
             Page::Menu => "Up/Down select   Enter open   PgUp/PgDn accounts   R refresh   Q quit",
+            Page::Confirm(Operation::Switch) => {
+                "↑↓ select   Enter choose   PgUp/PgDn scroll   Esc back"
+            }
             Page::Confirm(_) => "Up/Down select   Enter choose   Ctrl+G confirm   Esc back",
             Page::Watch => "",
             Page::Accounts(_) => {
@@ -616,8 +649,14 @@ pub fn choose(
                     && key.code == KeyCode::Char('g')
                     && key.modifiers == KeyModifiers::CONTROL
                 {
-                    state.cursor = 1;
-                    true
+                    // The switch dialog has two different scopes. Its shortcut
+                    // must never choose a scope on the user's behalf.
+                    if state.page == Page::Confirm(Operation::Switch) {
+                        state.cursor != 0
+                    } else {
+                        state.cursor = 1;
+                        true
+                    }
                 } else if !(key.modifiers - KeyModifiers::SHIFT).is_empty() {
                     continue;
                 } else {

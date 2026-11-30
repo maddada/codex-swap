@@ -144,6 +144,7 @@ impl DashboardAccounts {
         let index = match action {
             Action::Run { index, .. }
             | Action::Switch { index, .. }
+            | Action::LaunchDefault(index)
             | Action::Toggle(index)
             | Action::Remove(index) => index,
             Action::Add | Action::Save => {
@@ -192,6 +193,12 @@ impl DashboardAccounts {
                 Ok(format!(
                     "Global login and launch default set to slot {slot}."
                 ))
+            }
+            Action::LaunchDefault(_) => {
+                if store.data.default != self.default {
+                    bail!("Launch default changed. Select the account and confirm again.");
+                }
+                crate::account_state::set_launch_default(&mut store, &current)
             }
             Action::Toggle(_) => {
                 let enabled = !current.enabled;

@@ -8,9 +8,40 @@ use std::{
     ffi::OsStr,
     fs::{self, File, OpenOptions},
     io::{BufRead, BufReader, ErrorKind, Read},
-    os::unix::fs::{FileTypeExt, MetadataExt, OpenOptionsExt},
+    os::unix::{
+        ffi::OsStrExt,
+        fs::{FileTypeExt, MetadataExt, OpenOptionsExt},
+    },
     path::{Path, PathBuf},
 };
+
+#[derive(Debug)]
+pub(crate) struct BlockedSessions(pub Vec<String>);
+
+impl std::fmt::Display for BlockedSessions {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "cannot resume every running Codex")?;
+        for reason in &self.0 {
+            write!(f, "\n{reason}")?;
+        }
+        Ok(())
+    }
+}
+
+impl std::error::Error for BlockedSessions {}
+
+pub(super) fn blocker(pid: u32, reason: impl std::fmt::Display) -> String {
+    let tty = fs::read_link(format!("/proc/{pid}/fd/0")).ok();
+    let terminal = tty
+        .as_deref()
+        .and_then(|p| p.strip_prefix("/dev/pts").ok())
+        .and_then(Path::to_str)
+        .filter(|n| !n.is_empty() && n.bytes().all(|b| b.is_ascii_digit()));
+    match terminal {
+        Some(n) => format!("PID {pid} (/dev/pts/{n}): {reason}"),
+        None => format!("PID {pid}: {reason}"),
+    }
+}
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(super) struct Session {
@@ -19,39 +50,83 @@ pub(super) struct Session {
     pub(super) cwd: PathBuf,
     pub(super) tty: PathBuf,
     start_ticks: u64,
+    executable_inode: (u64, u64),
     rollout: PathBuf,
     inode: (u64, u64),
     forked_from: Option<String>,
 }
 
-pub(super) fn discover(pids: &[u32], main_home: &Path, configured: &OsStr) -> Result<Vec<Session>> {
+pub(super) struct History {
+    sessions: PathBuf,
+    locks: PathBuf,
+    sqlite: PathBuf,
+}
+
+impl History {
+    fn open(main: &Path) -> Result<Self> {
+        Ok(Self {
+            sessions: main
+                .join("sessions")
+                .canonicalize()
+                .context("no accessible shared Codex sessions directory")?,
+            locks: main
+                .join("thread-writer-locks")
+                .canonicalize()
+                .context("no accessible shared Codex thread lock directory")?,
+            sqlite: crate::sharing::sqlite_home(main)?
+                .canonicalize()
+                .context("no accessible shared Codex SQLite directory")?,
+        })
+    }
+
+    pub(super) fn session(&self, pid: u32, configured: &OsStr) -> Result<Session> {
+        inspect(pid, &self.sessions, &self.locks, &self.sqlite, configured)
+    }
+}
+
+/// Inspect every PID and report each blocker before accepting a batch. During
+/// preflight the caller also pins each PID and validates its terminal supervisor.
+pub(super) fn inspect_group<T>(
+    pids: &[u32],
+    main: &Path,
+    check: impl Fn(&History, u32) -> Result<(Session, T)>,
+) -> Result<Vec<(Session, T)>> {
     if pids.is_empty() {
         return Ok(Vec::new());
     }
-    let sessions = main_home
-        .join("sessions")
-        .canonicalize()
-        .context("no accessible shared Codex sessions directory")?;
-    let locks = main_home
-        .join("thread-writer-locks")
-        .canonicalize()
-        .context("no accessible shared Codex thread lock directory")?;
-    let sqlite = crate::sharing::sqlite_home(main_home)?
-        .canonicalize()
-        .context("no accessible shared Codex SQLite directory")?;
+    let history = History::open(main).map_err(|e| {
+        BlockedSessions(
+            pids.iter()
+                .map(|&pid| blocker(pid, format_args!("{e:#}")))
+                .collect(),
+        )
+    })?;
     let mut result = Vec::new();
     let mut seen = BTreeSet::new();
+    let mut blocked = Vec::new();
     for &pid in pids {
-        let session = inspect(pid, &sessions, &locks, &sqlite, configured)
-            .with_context(|| format!("cannot safely restart Codex PID {pid}"))?;
-        ensure!(
-            seen.insert(session.uuid.clone()),
-            "multiple processes report the same thread"
-        );
-        result.push(session);
+        match check(&history, pid) {
+            Ok((session, extra)) if seen.insert(session.uuid.clone()) => {
+                result.push((session, extra))
+            }
+            Ok(_) => blocked.push(blocker(pid, "another process reports the same thread")),
+            Err(error) => blocked.push(blocker(pid, format_args!("{error:#}"))),
+        }
     }
-    result.sort_by_key(|s| s.pid);
+    if !blocked.is_empty() {
+        return Err(BlockedSessions(blocked).into());
+    }
+    result.sort_by_key(|(session, _)| session.pid);
     Ok(result)
+}
+
+pub(super) fn discover(pids: &[u32], main: &Path, configured: &OsStr) -> Result<Vec<Session>> {
+    Ok(inspect_group(pids, main, |history, pid| {
+        Ok((history.session(pid, configured)?, ()))
+    })?
+    .into_iter()
+    .map(|(session, ())| session)
+    .collect())
 }
 
 fn rollout_id<'a>(name: &'a str, path: &Path, sessions: &Path) -> Result<&'a str> {
@@ -119,10 +194,27 @@ fn invocation(args: &[u8], sqlite: &Path) -> Result<Option<String>> {
                 ensure!(words.next().is_none(), "resume includes extra arguments");
                 return Ok(Some(id.to_owned()));
             }
+            b"app-server" => bail!(
+                "Codex app-server is managed by its client and cannot be resumed as a terminal"
+            ),
             _ => bail!("only plain interactive Codex sessions or resume UUID can be restarted"),
         }
     }
     Ok(None)
+}
+
+fn native_executable(name: &OsStr, links: u64, configured: &OsStr) -> bool {
+    // Linux appends this suffix to /proc/PID/exe after an upgrade unlinks
+    // the running image. A live file with the literal suffix is distinct.
+    let name = if links == 0 {
+        name.as_bytes()
+            .strip_suffix(b" (deleted)")
+            .map(OsStr::from_bytes)
+            .unwrap_or(name)
+    } else {
+        name
+    };
+    name == "codex" || Some(name) == Path::new(configured).file_name()
 }
 
 fn inspect(
@@ -137,10 +229,12 @@ fn inspect(
         fs::metadata(&proc)?.uid() == unsafe { libc::geteuid() },
         "process owner changed"
     );
-    let exe = fs::read_link(proc.join("exe"))?;
+    let image = proc.join("exe");
+    let exe = fs::read_link(&image)?;
+    let executable = fs::metadata(&image)?;
     let name = exe.file_name().context("unrecognized executable")?;
     ensure!(
-        name == "codex" || Some(name) == Path::new(configured).file_name(),
+        native_executable(name, executable.nlink(), configured),
         "process is not the native Codex TUI"
     );
     let args = fs::read(proc.join("cmdline"))?;
@@ -207,7 +301,7 @@ fn inspect(
             );
             ensure!(
                 lock_id.replace(id.to_owned()).is_none(),
-                "multiple live thread writers"
+                "this terminal owns multiple threads; finish the extra threads before restarting"
             );
         } else if name.starts_with("rollout-") && name.ends_with(".jsonl") {
             let id = rollout_id(name, &path, sessions)?;
@@ -229,7 +323,7 @@ fn inspect(
                 rollout
                     .replace((id.to_owned(), path, entry.path()))
                     .is_none(),
-                "multiple open rollouts"
+                "this terminal has multiple session logs open; finish the extra threads before restarting"
             );
         } else if name
             .strip_prefix("state_")
@@ -274,6 +368,7 @@ fn inspect(
         cwd,
         tty,
         start_ticks,
+        executable_inode: (executable.dev(), executable.ino()),
         rollout: path,
         inode,
         forked_from,
@@ -371,6 +466,24 @@ mod tests {
     const ID: &str = "019abcdef0-0000-7000-8000-1234567890ab";
 
     #[test]
+    fn deleted_executable_suffix_requires_an_unlinked_codex_image() {
+        let configured = OsStr::new("/opt/bin/client");
+        for (name, links, expected) in [
+            ("codex", 1, true),
+            ("codex (deleted)", 0, true),
+            ("client (deleted)", 0, true),
+            ("codex (deleted)", 1, false),
+            ("codex (deleted) (deleted)", 0, false),
+            ("node (deleted)", 0, false),
+        ] {
+            assert_eq!(
+                native_executable(OsStr::new(name), links, configured),
+                expected
+            );
+        }
+    }
+
+    #[test]
     fn allow_only_equivalent_account_and_sqlite_overrides() {
         let root = tempfile::tempdir().unwrap();
         let sqlite = root.path().canonicalize().unwrap();
@@ -423,6 +536,7 @@ mod tests {
             uuid: id.into(),
             tty: "/dev/pts/1".into(),
             start_ticks: 0,
+            executable_inode: (0, 0),
             cwd: home.clone(),
             rollout: path.clone(),
             inode: (stat.dev(), stat.ino()),

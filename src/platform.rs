@@ -24,7 +24,9 @@ pub fn keep_lease_across_exec(file: &std::fs::File) -> anyhow::Result<()> {
 
 #[cfg(unix)]
 pub fn codex_command(binary: &std::ffi::OsStr) -> anyhow::Result<std::process::Command> {
-    Ok(std::process::Command::new(binary))
+    Ok(std::process::Command::new(crate::launcher::resolve_binary(
+        binary,
+    )?))
 }
 
 #[cfg(unix)]

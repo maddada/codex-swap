@@ -17,7 +17,7 @@ import termios
 import time
 
 from demo_workflows import credentials
-from test_picker import own_terminal, switch_in_dashboard
+from test_picker import blocked_switch_in_dashboard, own_terminal, switch_in_dashboard
 
 SCRIPTS = Path(__file__).resolve().parent
 SESSIONS = ["018e17b0-f69a-7086-9841-a2e48acbe07b", "018e1898-3a66-7fca-bf21-07a6dd8d51fd"]
@@ -100,7 +100,8 @@ class Fixture:
             os.close(master)
 
 
-def start_session(fixture, name, session, tracked=True, restartable=False, *, binary=None, env=None, flags=()):
+def start_session(fixture, name, session, tracked=True, restartable=False, *, binary=None, env=None, flags=(),
+                  args=()):
     cwd = fixture.root / name
     cwd.mkdir()
     for flag in flags:
@@ -123,6 +124,8 @@ def start_session(fixture, name, session, tracked=True, restartable=False, *, bi
     command = [binary or fixture.binary, "run", "alpha", mode]
     if restartable:
         command.extend(["--", "resume", session])
+    elif args:
+        command.extend(["--", *args])
     child = subprocess.Popen(command, env=env or fixture.env,
                              cwd=cwd, stdin=slave, stdout=slave, stderr=slave, preexec_fn=own_terminal)
     os.close(slave)
@@ -204,16 +207,34 @@ def exercise(f):
             unmanaged.terminate()
             unmanaged.wait(timeout=5)
             os.close(master)
-        unknown, master, *_ = start_session(f, "untracked", "018e1899-3a66-7fca-bf21-07a6dd8d51fd", False)
+        blocked = []
         try:
+            blocked.append(start_session(f, "untracked", "018e1899-3a66-7fca-bf21-07a6dd8d51fd", False))
+            blocked.append(start_session(f, "app-server", "018e1899-3a66-7fca-bf21-07a6dd8d51ff",
+                                         args=("app-server",)))
             code, text = f.switch(args, b"[y/N]", b"y\n")
-            assert code != 0 and "cannot resume every running Codex" in text and unknown.poll() is None, text
-            assert all(child.poll() is None for child, *_ in sessions)
+            assert code != 0 and "cannot resume every running Codex" in text and "app-server" in text, text
+            blocked_pids = [child.pid for child, *_ in blocked]
+            assert all(f"PID {pid}" in text for pid in blocked_pids), text
+            blocked_switch_in_dashboard(f, blocked_pids)
+            assert all(child.poll() is None for child, *_ in sessions + blocked)
+            assert before == [p.read_bytes() for p in [f.main_auth, f.registry]]
+            blocked_switch_in_dashboard(f, blocked_pids, future_only=True)
+            assert f.main_auth.read_bytes() == before[0]
+            assert json.loads(f.registry.read_text()) == dict(json.loads(before[1]), default=2)
+            probe = f.root / "report-home"
+            probe.write_text('#!/bin/sh\nprintf "%s\\n" "$CODEX_HOME"\n')
+            probe.chmod(0o700)
+            home = Path(f.command("--codex-bin", probe, "run", check=True).stdout.strip())
+            assert home != f.main and json.loads((home / "auth.json").read_text()) == f.auth["beta"]
+            assert all(child.poll() is None for child, *_ in sessions + blocked)
+            f.command("switch", "alpha", check=True)
             assert before == [p.read_bytes() for p in [f.main_auth, f.registry]]
         finally:
-            unknown.terminate()
-            unknown.wait(timeout=5)
-            os.close(master)
+            for child, master, *_ in blocked:
+                child.terminate()
+                child.wait(timeout=5)
+                os.close(master)
         # A new client that appeared while reviewing the exact process list never
         # receives a signal, and both initially selected clients stay alive.
         newcomers = []
@@ -351,7 +372,32 @@ def failed_attach(f):
         os.close(master)
 
 
-def worker(binary, outer_pidns, outer_mntns, attach_failure):
+def upgraded_executable(f):
+    old, master, cwd, rollout, original = start_session(f, "upgraded", SESSIONS[0])
+    try:
+        old_exe = Path(f"/proc/{old.pid}/exe")
+        assert old_exe.samefile(f.fake)
+        replacement = f.root / "new-codex"
+        shutil.copy2(f.fake, replacement)
+        replacement.replace(f.fake)
+        assert old_exe.readlink() == Path(str(f.fake) + " (deleted)")
+        assert old_exe.stat().st_nlink == 0 and not old_exe.samefile(f.fake)
+
+        code, text = f.switch(["switch", "beta", "--restart-sessions"], b"[y/N]", b"y\n")
+        assert code == 0 and "Verified resumed " + SESSIONS[0] in text, text
+        pid, home, owner, *args = (cwd / "resumed").read_text().splitlines()
+        assert old.poll() is not None and Path(f"/proc/{pid}/exe").samefile(f.fake)
+        assert Path(home) == f.main and owner == "beta" and args[-2:] == ["resume", SESSIONS[0]]
+        assert rollout.read_text() == original
+        print("OK: a client running the replaced executable resumes its thread with the new executable")
+    finally:
+        if old.poll() is None:
+            old.terminate()
+            old.wait(timeout=5)
+        os.close(master)
+
+
+def worker(binary, outer_pidns, outer_mntns, scenario):
     # Only enter test code after checking the actual kernel isolation. The test never
     # runs xswap's switch command in the original machine's process namespace.
     if (os.getpid() != 1 or os.readlink("/proc/self/ns/pid") == outer_pidns
@@ -365,23 +411,21 @@ def worker(binary, outer_pidns, outer_mntns, attach_failure):
         source = SCRIPTS.parent / "tests/fixtures/restart_client.c"
         subprocess.run(["cc", "-Wall", "-Wextra", "-Werror", str(source), "-o", str(fixture.fake)],
                        check=True, env=fixture.env)
-        if attach_failure:
-            failed_attach(fixture)
-        else:
-            exercise(fixture)
+        scenario(fixture)
 
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("binary", nargs="?", type=Path, default=SCRIPTS.parent / "target/release/xswap")
     parser.add_argument("--worker", nargs=2, help=argparse.SUPPRESS)
-    parser.add_argument("--attach-failure", action="store_true", help=argparse.SUPPRESS)
+    scenarios = {"handoff": exercise, "attach-failure": failed_attach, "upgrade": upgraded_executable}
+    parser.add_argument("--scenario", choices=scenarios, default="handoff", help=argparse.SUPPRESS)
     opts = parser.parse_args()
     if sys.platform != "linux":
         parser.error("Linux is required")
     binary = opts.binary.resolve(strict=True)
     if opts.worker:
-        worker(binary, *opts.worker, opts.attach_failure)
+        worker(binary, *opts.worker, scenarios[opts.scenario])
         return
     for program in ("unshare", "mount", "tmux", "cc"):
         if not shutil.which(program):
@@ -399,11 +443,11 @@ def main():
         fixtures.mkdir(parents=True)
         shutil.copyfile(SCRIPTS.parent / "tests/fixtures/restart_client.c", fixtures / "restart_client.c")
         executable = shutil.copy(binary, stage / "xswap")
-        for case in ([], ["--attach-failure"]):
+        for case in scenarios:
             subprocess.run(["unshare", "--user", "--map-root-user", "--pid", "--fork", "--mount-proc",
                             sys.executable, scripts / "test_restart_sessions.py", executable,
                             "--worker", os.readlink("/proc/self/ns/pid"), os.readlink("/proc/self/ns/mnt"),
-                            *case], cwd=stage, check=True)
+                            "--scenario", case], cwd=stage, check=True)
 
 
 if __name__ == "__main__":

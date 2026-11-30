@@ -221,9 +221,18 @@ impl Store {
     /// The user requested directory-to-account mappings inherited by subfolders.
     /// Explicit launches win; otherwise the nearest canonical ancestor mapping wins before the saved global default.
     pub fn selected_for_run(&self, identifier: Option<&str>) -> Result<RunSelection> {
+        self.selected_for_run_in(identifier, Path::new("."))
+    }
+
+    pub(crate) fn selected_for_run_in(
+        &self,
+        identifier: Option<&str>,
+        directory: &Path,
+    ) -> Result<RunSelection> {
         let mapping = if identifier.is_none() {
-            std::env::current_dir()?
-                .canonicalize()?
+            directory
+                .canonicalize()
+                .context("resolve Codex working directory for account selection")?
                 .ancestors()
                 .find_map(|p| self.data.directory_mappings.get_key_value(p))
         } else {
@@ -375,7 +384,6 @@ impl Store {
         Ok(())
     }
 
-    #[cfg(target_os = "linux")]
     pub(crate) fn refuse_lease_stops(&mut self) {
         self.stop_codex = StopCodex::Never;
     }

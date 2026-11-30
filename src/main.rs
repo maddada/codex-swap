@@ -8,6 +8,8 @@ mod dashboard;
 mod dashboard_usage;
 mod fsutil;
 mod launch;
+#[cfg(unix)]
+mod launcher;
 mod login_staging;
 mod maintenance;
 mod mappings;
@@ -135,6 +137,14 @@ fn execute(cli: &Cli) -> anyhow::Result<()> {
 }
 
 fn main() {
+    #[cfg(unix)]
+    if launcher::invoked_as_codex() {
+        if let Err(error) = launcher::run() {
+            eprintln!("codex: {error:#}");
+            std::process::exit(1);
+        }
+        return;
+    }
     let mut args = cli::arguments();
     if args.len() == 1 && picker::interactive_terminal() {
         args.push("tui".into());

@@ -146,7 +146,7 @@ Aliases are 1-64 ASCII letters, digits, dots, hyphens or underscores. They canno
 
 ## Interactive account dashboard
 
-Run `xswap` or `xswap tui` in a terminal. Each account shows its slot, email, alias and status on one line when space permits. **Reset vouchers** is the number of manual resets available to that account. Beside each quota bar, **Quota refills in** shows the time until that allowance recovers automatically, followed by the scheduled Pacific time (PST/PDT). A question mark means the service did not report the value. The live countdown updates locally. Saved snapshots show the time remaining when each account was read. Choose **Switch account** to open the full-screen account picker. Click any line of the account’s block, or use the arrow keys and **Enter**. The confirmation starts on **Cancel**. Select **Confirm switch** to set the main login and launch default. **Esc** returns one screen. **Run Codex** opens the same kind of picker for a single launch. [Switch account preview](docs/dashboard-switch.png)
+Run `xswap` or `xswap tui` in a terminal. Each account shows its slot, email, alias and status on one line when space permits. **Reset vouchers** is the number of manual resets available to that account. Beside each quota bar, **Quota refills in** shows the time until that allowance recovers automatically, followed by the scheduled Pacific time (PST/PDT). A question mark means the service did not report the value. The live countdown updates locally. Saved snapshots show the time remaining when each account was read. Choose **Switch account** to open the full-screen account picker. Click any line of the account’s block, or use the arrow keys and **Enter**. After picking the account, choose **New launches only** to set the launch default for future sessions. On Linux, **Switch running sessions too** also changes the main login and offers to restart saved sessions on that account. The scope picker starts on **Cancel**. **Esc** returns one screen. **Run Codex** opens the same kind of picker for a single launch. [Switch account preview](docs/dashboard-switch.png)
 
 On Linux, choose **Run restartable Codex** to start a session with shared conversation history. When you want to move saved sessions to another account, open **Switch account** in a separate terminal and confirm the sessions shown. Click **[I] Details** or press **I** on the dashboard to read and copy the full result, including recovery or attach commands.
 
@@ -196,6 +196,14 @@ Account selection removes inherited `OPENAI_API_KEY`, `CODEX_API_KEY`, `CODEX_AC
 
 ## Switch the global Codex login
 
+In the dashboard, **Switch account → New launches only** updates the account that future `xswap run` sessions use. Existing sessions keep their login. To apply this choice to interactive `codex` launches on Unix, put an optional user-level link to xswap ahead of the official Codex executable on PATH. For an xswap installation in `~/.local/bin`, run:
+
+```sh
+ln -s xswap "$HOME/.local/bin/codex"
+```
+
+This command requires an available filename and leaves any existing entry intact. A new shell will pick up the link. Plain `codex` then uses the same directory mappings and launch default as `xswap run`. The launcher starts local interactive sessions with `--no-daemon` to keep each account separate from existing background sessions. This requires an official Codex CLI that supports that flag. Explicit Codex homes and authentication environments, native services and commands such as `codex login` and `codex exec` go directly to the official CLI. To undo the opt-in, remove the link you created.
+
 Switch the global login from a separate terminal:
 
 ```sh
@@ -225,7 +233,7 @@ xswap switch work --restart-sessions
 
 An ordinary interactive switch, including the dashboard’s **Switch account** action, also offers a restart when all sessions qualify. The prompt lists process IDs, conversation UUIDs and working directories. Finish any active command and save work before confirming. A restart interrupts the current turn and opens each saved conversation at its last persisted point. Running tools and unsent messages must be handled in the resumed session.
 
-Restart requires Linux, tmux and an interactive Codex session with a saved thread in the shared history. Use `--restartable` for launches from a shell. Dedicated terminal session leaders can also qualify. Before stopping the group, xswap verifies each process’s terminal, session writer lock, open transcript and shared state. Background services, private histories, unsupported launch options and unsaved threads can block the restart. If any process cannot be verified, xswap leaves the group running. `XSWAP_STOP_CODEX=never` also refuses a restart while Codex is running.
+Restart requires Linux, tmux and an interactive Codex session with a saved thread in the shared history. Use `--restartable` for launches from a shell. The optional user-level launcher also supervises plain interactive `codex` and `codex resume UUID` on Linux when the account already uses shared history. Dedicated terminal session leaders can also qualify. Before stopping the group, xswap verifies each process’s terminal, session writer lock, open transcript and shared state. Background services, private histories, unsupported launch options and unsaved threads can block the restart. If a process cannot be verified, the dashboard lists the blocking PIDs, their terminals when available, and the reasons. Choose **Back** to finish those sessions and retry, or **New launches only** to apply the selected account to future sessions while the group keeps running. `XSWAP_STOP_CODEX=never` also refuses a restart while Codex is running.
 
 macOS and Windows retain the existing process guard and manual resume flow.
 

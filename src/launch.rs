@@ -63,6 +63,8 @@ pub enum Mode {
     Account,
     ShareHistory,
     Restartable,
+    #[cfg(unix)]
+    Launcher,
 }
 
 pub fn run(
@@ -94,16 +96,23 @@ pub fn run_in_store(
         #[cfg(not(target_os = "linux"))]
         bail!("restartable sessions require Linux");
     }
-    let selection = store.selected_for_run(identifier)?;
+    let local_tui = config_assets::local_tui(args);
+    let selection =
+        if identifier.is_none() && local_tui && !store.data.directory_mappings.is_empty() {
+            store.selected_for_run_in(None, &config_assets::launch_directory(args))?
+        } else {
+            store.selected_for_run(identifier)?
+        };
     let selected = selection.account;
     let home = selection.home;
-    let shared = mode != Mode::Account
+    let share_requested = matches!(mode, Mode::ShareHistory | Mode::Restartable);
+    let shared = share_requested
         || selected.as_ref().is_some_and(|a| a.share_history)
         || home == store.data.main_home;
     check_overrides(args, shared)?;
     let enabling = selected
         .as_ref()
-        .is_some_and(|a| mode != Mode::Account && !a.share_history);
+        .is_some_and(|a| share_requested && !a.share_history);
     let lease = store.lease(
         &home,
         enabling && selected.as_ref().is_some_and(|a| a.home == home),
@@ -146,7 +155,20 @@ pub fn run_in_store(
             sharing::history(&store.data.main_home, &home)?;
         }
     }
-    if mode == Mode::Restartable {
+    #[cfg(target_os = "linux")]
+    let supervise = mode == Mode::Restartable
+        || (mode == Mode::Launcher && shared && crate::restart::validate_launch(args).is_ok());
+    #[cfg(unix)]
+    let isolated_tui =
+        mode == Mode::Launcher || (selected.is_some() && home != store.data.main_home && local_tui);
+    #[cfg(not(unix))]
+    let isolated_tui = false;
+    if (mode == Mode::Restartable || isolated_tui)
+        && !args
+            .iter()
+            .take_while(|arg| *arg != "--")
+            .any(|arg| arg == "--no-daemon")
+    {
         cmd.arg("--no-daemon");
     }
     cmd.args(args);
@@ -159,7 +181,7 @@ pub fn run_in_store(
     #[cfg(target_os = "linux")]
     let resumed_pane = matches!(cli.command, crate::cli::Action::ResumeSwitched { .. });
     #[cfg(target_os = "linux")]
-    if mode == Mode::Restartable || resumed_pane {
+    if supervise || resumed_pane {
         let root = store.root.clone();
         drop(store);
         return crate::restart::supervise(cmd, &root, lease, snapshot_lease, resumed_pane);

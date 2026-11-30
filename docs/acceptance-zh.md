@@ -17,7 +17,7 @@ python3 scripts/demo_workflows.py --ui
 3. 按 Esc 回到菜单，在 Theme 中选择 Graphite 或 Tide。进入 Run Codex，再选 work。假 Codex 会打印实际使用的账号与临时 home。
 4. 重新打开演示，选择 Remove account 和 lab。先取消，观察 lab 仍在列表。再次选择并确认后，列表移除 lab，提示会显示保留的账号 home。新的演示会重新创建三个虚构账号。
 
-Add account 提供保存当前主目录登录和打开 Codex 登录流程两种入口。保存当前登录会按 `xswap add` 的规则将该账号设为启动默认。Switch account 更改主登录和保存的启动默认。确认页默认选中 Cancel。点击 Confirm switch，或按 ↓ 再按 Enter，即可确认。Disable / enable account 控制该账号是否参与隐式选择。
+Add account 提供保存当前主目录登录和打开 Codex 登录流程两种入口。保存当前登录会按 `xswap add` 的规则将该账号设为启动默认。在 Switch account 选好账号后，New launches only 设置新会话的默认账号。Unix 上安装用户级启动器后，直接运行 `codex` 也遵循这个默认值。Linux 上选 Switch running sessions too，会显示可重启的会话清单。确认后，xswap 切换主登录，并在原项目目录下逐个 resume 已保存的对话。遇到无法恢复的进程，页面列出 PID、可识别的终端和原因，可以返回或只更改新会话默认账号。macOS 和 Windows 提供 Switch main Codex login，需要先退出正在运行的客户端。选择页默认高亮 Cancel。Disable / enable account 控制该账号是否参与隐式选择。
 
 使用自己的账号时，在交互终端执行 `./target/release/xswap` 或 `./target/release/xswap tui`。面板打开时会查询额度一次，之后可以手动刷新。要回放已有报告，可用 `xswap tui --from-json FILE`，账号操作仍作用于当前 registry。
 

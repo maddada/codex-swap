@@ -505,11 +505,55 @@ pub fn select_global(cli: &Cli, identifier: Option<&str>) -> Result<()> {
     Ok(())
 }
 
+/// A launch default selects a home for the next client. Existing clients can
+/// continue refreshing their own credentials while the registry is updated.
+pub(crate) fn set_launch_default(store: &mut Store, selected: &Account) -> Result<String> {
+    Store::require_enabled(selected)?;
+    let effective = store.effective_account(selected, store.observe_live_account().as_ref());
+    auth::verify(&effective.home, &selected.identity)?;
+    store.data.default = Some(selected.number);
+    store.save()?;
+    Ok(format!(
+        "New launches default to slot {}. Existing sessions keep their login.",
+        selected.number
+    ))
+}
+
+#[cfg(target_os = "linux")]
+fn choose_after_blocked(
+    cli: &Cli,
+    store: Store,
+    selected: &Account,
+    prompt: crate::dashboard::RestartPrompt,
+    blocked: &crate::restart::BlockedSessions,
+) -> Result<String> {
+    let root = store.root.clone();
+    let main = store.data.main_home.clone();
+    let previous_default = store.data.default;
+    drop(store);
+    let details = blocked.0.join("\n");
+    if !crate::dashboard::show_blocked(prompt, &blocked.0, selected)? {
+        return Ok(format!(
+            "Switch cancelled. All sessions are still running.\n{details}"
+        ));
+    }
+    let mut store = Store::open(cli)?;
+    anyhow::ensure!(
+        store.root == root
+            && store.data.main_home == main
+            && store.data.default == previous_default
+            && store.resolve(&selected.number.to_string())? == *selected,
+        "account selection changed; select the account and confirm again"
+    );
+    let message = set_launch_default(&mut store, selected)?;
+    Ok(format!("{message}\nManual attention:\n{details}"))
+}
+
 pub fn select_global_in_store(
     cli: &Cli,
     mut store: Store,
     identifier: Option<&str>,
-    _prompt: Option<crate::dashboard::RestartPrompt>,
+    prompt: Option<crate::dashboard::RestartPrompt>,
 ) -> Result<Option<String>> {
     let restart_requested = matches!(
         cli.command,
@@ -560,10 +604,12 @@ pub fn select_global_in_store(
     } else {
         Some(selected.number)
     };
-    if live
+    let same_login = live
         .as_ref()
-        .is_some_and(|account| account.number == selected.number)
-    {
+        .is_some_and(|account| account.number == selected.number);
+    // A different saved home can have live sessions even when the main login
+    // already matches the destination. An explicit handoff must inspect them.
+    if same_login && !restart_requested && prompt.is_none() {
         store.data.default = default;
         store.save()?;
         return Ok(None);
@@ -576,20 +622,43 @@ pub fn select_global_in_store(
     }
     // Every global-switch entry point uses the same process policy. Validate the
     // destination before any prompt/lease can stop Codex, and again at commit.
-    auth::verify(&selected.home, &selected.identity)?;
-    #[cfg(target_os = "linux")]
-    if restart_requested || crate::restart::should_offer(cli) {
-        if let Some(plan) = crate::restart::Plan::inspect(cli, &store)? {
-            return plan
-                .switch(cli, store, selected, default, _prompt)
-                .map(Some);
-        }
-        // The confirmed set was empty. A new process must never be stopped by this switch.
-        store.refuse_lease_stops();
-        install_global(cli, store, &selected, default, crate::cli::StopCodex::Never)?;
-        return Ok(None);
+    if !same_login {
+        auth::verify(&selected.home, &selected.identity)?;
     }
-    install_global(cli, store, &selected, default, cli.stop_policy())?;
+    // A scope selection in the dashboard never authorizes a close-only action.
+    let stop = if prompt.is_some() {
+        crate::cli::StopCodex::Never
+    } else {
+        cli.stop_policy()
+    };
+    #[cfg(target_os = "linux")]
+    let stop = if prompt.is_some() || restart_requested || crate::restart::should_offer(cli) {
+        match crate::restart::Plan::inspect(cli, &store) {
+            Ok(Some(plan)) => return plan.switch(cli, store, selected, default, prompt).map(Some),
+            Err(error) => {
+                if let (Some(prompt), Some(blocked)) = (
+                    prompt,
+                    error.downcast_ref::<crate::restart::BlockedSessions>(),
+                ) {
+                    return choose_after_blocked(cli, store, &selected, prompt, blocked).map(Some);
+                }
+                return Err(error);
+            }
+            // The verified set was empty. Never stop a newly arrived process.
+            Ok(None) => crate::cli::StopCodex::Never,
+        }
+    } else {
+        stop
+    };
+    if same_login {
+        store.data.default = default;
+        store.save()?;
+    } else {
+        if stop == crate::cli::StopCodex::Never {
+            store.refuse_lease_stops();
+        }
+        install_global(cli, store, &selected, default, stop)?;
+    }
     Ok(None)
 }
 

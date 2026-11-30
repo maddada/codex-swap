@@ -1,6 +1,6 @@
 use super::{
-    Screen,
-    layout::{Frame, Target},
+    RestartPrompt, Screen,
+    layout::{self, Frame, Ink, Target},
 };
 use anyhow::Result;
 use crossterm::{
@@ -9,15 +9,98 @@ use crossterm::{
 };
 use std::{io, path::Path};
 
+fn target(slot: u32, alias: Option<&str>) -> String {
+    let alias = alias
+        .map(|s| format!(" ({})", layout::label(s)))
+        .unwrap_or_default();
+    format!("Switch to account #{slot}{alias}")
+}
+
 pub(crate) fn confirm_restart(
     slot: u32,
     alias: Option<&str>,
     sessions: &[(u32, &str, &Path)],
-    prompt: super::RestartPrompt,
+    prompt: RestartPrompt,
+) -> Result<bool> {
+    let target = target(slot, alias);
+    session_dialog(
+        prompt,
+        &format!("Restart {} Codex session(s)?", sessions.len()),
+        ["Cancel", "Restart & resume"],
+        "↑/↓ select   Enter choose   PgUp/PgDn scroll   Esc cancel",
+        |frame| {
+            frame.line(None, 2, Ink::Accent, &target);
+            frame.line(
+                None,
+                2,
+                Ink::Warn,
+                "Restart interrupts current turns and tools. Unsent input is lost.",
+            );
+            frame.line(
+                None,
+                2,
+                Ink::Muted,
+                "Each session resumes its saved conversation in its original project.",
+            );
+            for (pid, uuid, cwd) in sessions {
+                frame.space();
+                frame.line(
+                    None,
+                    2,
+                    Ink::Strong,
+                    &format!("PID {pid}   {}", layout::label(uuid)),
+                );
+                frame.line(
+                    None,
+                    5,
+                    Ink::Muted,
+                    &layout::label(&cwd.display().to_string()),
+                );
+            }
+        },
+    )
+}
+
+pub(crate) fn show_blocked(
+    prompt: RestartPrompt,
+    reasons: &[String],
+    account: &crate::store::Account,
+) -> Result<bool> {
+    let target = target(account.number, account.alias.as_deref());
+    session_dialog(
+        prompt,
+        "Sessions that need manual attention",
+        ["Back", "New launches only"],
+        "↑/↓ select   Enter choose   PgUp/PgDn scroll   Esc back",
+        |frame| {
+            frame.line(None, 2, Ink::Accent, &target);
+            frame.line(None, 2, Ink::Warn, "All sessions are still running.");
+            for reason in reasons {
+                frame.space();
+                frame.line(None, 2, Ink::Main, &layout::label(reason));
+            }
+            frame.space();
+            frame.line(
+                None,
+                2,
+                Ink::Muted,
+                "For a full switch, finish or close the listed sessions and try again.",
+            );
+            frame.line(None, 2, Ink::Muted, super::FUTURE_SCOPE);
+        },
+    )
+}
+
+fn session_dialog(
+    prompt: RestartPrompt,
+    title: &str,
+    choices: [&str; 2],
+    hint: &str,
+    summary: impl Fn(&mut Frame),
 ) -> Result<bool> {
     let mut screen = Screen::open()?;
     let mut out = io::BufWriter::new(io::stdout());
-    let items = ["Cancel".to_owned(), "Restart & resume".to_owned()];
+    let items = choices.map(str::to_owned);
     let mut selection = 0;
     let mut top: usize = 0;
     let mut pressed = None;
@@ -25,18 +108,21 @@ pub(crate) fn confirm_restart(
     clicks.enter(prompt.opener);
     let accepted = loop {
         let (width, height) = terminal::size()?;
-        let frame = Frame::restart(width, height, slot, alias, sessions);
+        let mut frame = Frame::switch_panel(width, height, items.len());
+        if frame.fits() {
+            summary(&mut frame);
+        }
         top = top.min(frame.max_summary_top());
         frame.draw(
             &mut out,
             &items,
-            &format!("Restart {} Codex session(s)?", sessions.len()),
+            title,
             selection,
             top,
             0,
             prompt.tide,
             None,
-            "↑/↓ select   Enter choose   PgUp/PgDn scroll   Esc cancel",
+            hint,
             None,
         )?;
         let event = loop {
@@ -79,7 +165,7 @@ pub(crate) fn confirm_restart(
                 };
                 match m.kind {
                     MouseEventKind::Down(MouseButton::Left) => {
-                        if item == Some(1) && clicks.blocks(m.column, m.row) {
+                        if clicks.blocks(m.column, m.row) {
                             pressed = None;
                             continue;
                         }

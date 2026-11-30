@@ -61,6 +61,83 @@ fn value_option(arg: &str) -> Option<(ValueOption, Option<&str>)> {
     None
 }
 
+/// Return how many argv entries this root option consumes, using the same
+/// attached-value and repeated-image rules as the config layer inspector.
+fn value_option_width(args: &[OsString]) -> Option<usize> {
+    let (kind, attached) = value_option(args.first()?.to_str()?)?;
+    if attached.is_some() {
+        return Some(1);
+    }
+    let values = args[1..]
+        .iter()
+        .take_while(|arg| !arg.as_encoded_bytes().starts_with(b"-"));
+    Some(
+        1 + if matches!(kind, ValueOption::Image) {
+            values.count()
+        } else {
+            values.take(1).count()
+        },
+    )
+}
+
+// Only add account/daemon arguments to local interactive sessions. Help,
+// native services, and tooling must keep the exact invocation and environment.
+pub(crate) fn local_tui(args: &[OsString]) -> bool {
+    let mut args = args;
+    let mut positional = false;
+    while let Some((word, rest)) = args.split_first() {
+        let bytes = word.as_encoded_bytes();
+        let flag = if bytes.starts_with(b"-") {
+            bytes.split(|&b| b == b'=').next().unwrap_or(bytes)
+        } else {
+            bytes
+        };
+        if matches!(
+            flag,
+            b"--"
+                | b"--help"
+                | b"-h"
+                | b"--version"
+                | b"-V"
+                | b"--remote"
+                | b"--remote-auth-token-env"
+                | b"--oss"
+                | b"--local-provider"
+        ) {
+            return flag == b"--";
+        }
+        if let Some(width) = value_option_width(args) {
+            args = &args[width..];
+            continue;
+        }
+        match flag {
+            b"--no-alt-screen"
+            | b"--no-daemon"
+            | b"--search"
+            | b"--worktree"
+            | b"--strict-config"
+            | b"--approve-for-me"
+            | b"--yolo"
+            | b"--dangerously-bypass-approvals-and-sandbox"
+            | b"--dangerously-bypass-hook-trust"
+            | b"--full-auto" => (),
+            _ if positional => (),
+            _ if bytes.starts_with(b"-") => return false,
+            // Include internal entrypoints invoked by IDEs and older releases.
+            b"agents" | b"exec" | b"e" | b"x" | b"review" | b"login" | b"logout" | b"mcp"
+            | b"mcp-server" | b"plugin" | b"app" | b"app-server" | b"remote-control"
+            | b"completion" | b"update" | b"doctor" | b"sandbox" | b"debug" | b"apply" | b"a"
+            | b"queue" | b"archive" | b"delete" | b"migrate-rollouts" | b"migrate-nfs-db"
+            | b"unarchive" | b"cloud" | b"exec-server" | b"features" | b"help" | b"apply-patch"
+            | b"apply_patch" => return false,
+            // resume, fork, or a positional initial prompt.
+            _ => positional = true,
+        }
+        args = rest;
+    }
+    true
+}
+
 pub(super) fn invocation<'a>(args: &'a [OsString], current: &Path) -> Invocation<'a> {
     let mut directory = None;
     let mut command = None;
