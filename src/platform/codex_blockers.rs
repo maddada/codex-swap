@@ -10,7 +10,6 @@ use std::{
 /// CDXC:AgentProviders 2026-09-28 SEE-ALSO:
 /// Ghostex's account login (server/src/accounts/setup.rs) reads "Codex is running (PID …)" from this refusal to offer sleeping the sessions that own those processes; keep the wording stable.
 pub fn clear(
-    shown: &[u32],
     targets: &[u32],
     stop: StopCodex,
     why: &str,
@@ -19,7 +18,7 @@ pub fn clear(
     if targets.is_empty() {
         return Ok(());
     }
-    let list = join(if shown.is_empty() { targets } else { shown });
+    let list = join(targets);
     let agreed = match stop {
         StopCodex::Always => true,
         StopCodex::Never => false,
@@ -36,8 +35,13 @@ pub fn clear(
             "Codex is running (PID {list}) and {why}. Close those Codex sessions, or rerun with --stop-codex to end them"
         );
     }
+    // A terminal confirmation can take arbitrarily long. Only signal PIDs
+    // that are still blockers and that were covered by the confirmation.
+    let current = rescan()?;
     for pid in targets {
-        terminate(*pid);
+        if current.contains(pid) {
+            terminate(*pid);
+        }
     }
     let deadline = Instant::now() + Duration::from_secs(10);
     loop {
@@ -143,4 +147,24 @@ fn pids_except_self<'a>(lines: impl Iterator<Item = &'a str>) -> Vec<u32> {
     pids.sort_unstable();
     pids.dedup();
     pids
+}
+
+#[cfg(all(test, unix))]
+mod tests {
+    use super::*;
+    use std::process::{Command, Stdio};
+
+    #[test]
+    fn rescan_spares_a_process_that_has_already_released_its_lease() {
+        let mut child = Command::new("/bin/cat")
+            .stdin(Stdio::piped())
+            .spawn()
+            .unwrap();
+        let decision = clear(&[child.id()], StopCodex::Always, "fixture", || {
+            Ok(Vec::new())
+        });
+        drop(child.stdin.take());
+        assert!(child.wait().unwrap().success());
+        decision.unwrap();
+    }
 }

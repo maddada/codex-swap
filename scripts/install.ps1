@@ -45,17 +45,25 @@ $previous = $null
 $staged = $null
 $installationLock = $null
 $installedFiles = @('xswap.exe', 'LICENSE', 'THIRD_PARTY_NOTICES.md')
+$retirementReceipt = 'XSWAP_RETIRED_INSTALL'
 
 function Remove-PreviousInstallation([string]$Directory) {
-    if (Test-Path -LiteralPath (Join-Path $Directory 'INSTALLATION_INCOMPLETE')) {
-        Write-Verbose "Recovery files are retained: $Directory"
-        return
-    }
     try {
-        # Keep the old notices until its executable can be removed.
-        $oldBinary = Join-Path $Directory 'xswap.exe'
-        if (Test-Path -LiteralPath $oldBinary) { Remove-Item -LiteralPath $oldBinary -Force }
-        Remove-Item -LiteralPath $Directory -Recurse -Force
+        $dir = Get-Item -LiteralPath $Directory -Force
+        if ($dir.Name -cnotmatch '^xswap\.[0-9a-f]{32}\.previous$' -or
+            ($dir.Attributes -band [IO.FileAttributes]::ReparsePoint)) { return }
+        $files = @(Get-ChildItem -LiteralPath $Directory -Force)
+        foreach ($file in $files) {
+            # An incomplete transaction, user-added file, directory, or link is retained.
+            if ($file.PSIsContainer -or ($file.Attributes -band [IO.FileAttributes]::ReparsePoint) -or
+                ($file.Name -notin $installedFiles -and $file.Name -ne $retirementReceipt)) { return }
+        }
+        $receipt = Join-Path $Directory $retirementReceipt
+        if (-not [IO.File]::Exists($receipt) -or [IO.File]::ReadAllText($receipt) -cne $dir.Name) { return }
+        # Keep the old notices and receipt if a running executable cannot be removed.
+        foreach ($name in $installedFiles) { [IO.File]::Delete((Join-Path $Directory $name)) }
+        [IO.File]::Delete($receipt)
+        [IO.Directory]::Delete($Directory)
     } catch {
         Write-Verbose "An earlier installation is still in use: $Directory"
     }
@@ -103,12 +111,7 @@ try {
     } catch [IO.IOException] {
         throw "Could not acquire the installation lock in $InstallDir. Wait for any other installer to finish, then try again. $_"
     }
-    # Earlier upgrades can leave an executable that was still running at replacement time.
-    foreach ($old in @(Get-ChildItem -LiteralPath $InstallDir -Filter 'xswap.*.previous.exe' -File)) {
-        try { Remove-Item -LiteralPath $old.FullName -Force } catch {
-            Write-Verbose "An earlier executable is still in use: $($old.Name)"
-        }
-    }
+    # Only transactions with our retirement receipt are eligible for later cleanup.
     foreach ($old in @(Get-ChildItem -LiteralPath $InstallDir -Filter 'xswap.*.previous' -Directory)) {
         Remove-PreviousInstallation $old.FullName
     }
@@ -120,6 +123,7 @@ try {
         Copy-Item -LiteralPath (Join-Path $tempDir $name) -Destination (Join-Path $staged $name)
     }
     [IO.Directory]::CreateDirectory($previous) | Out-Null
+    [IO.File]::WriteAllText((Join-Path $previous $retirementReceipt), [IO.Path]::GetFileName($previous))
     $recoveryMarker = Join-Path $previous 'INSTALLATION_INCOMPLETE'
     [IO.File]::WriteAllText($recoveryMarker, '')
     $retired = @()

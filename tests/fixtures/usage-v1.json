@@ -1,0 +1,80 @@
+{
+  "schemaVersion": 1,
+  "accounts": [
+    {
+      "number": 1,
+      "alias": "work",
+      "email": "work@example.invalid",
+      "accountId": "fixture-1",
+      "fetchedAt": "2026-01-01T09:00:00Z",
+      "usage": {
+        "plan": null,
+        "allowed": true,
+        "limitReached": false,
+        "windows": [
+          {
+            "scope": "codex",
+            "kind": "weekly",
+            "usedPercent": 25,
+            "remainingPercent": 75,
+            "windowSeconds": 604800,
+            "resetsAt": "2026-01-08T09:00:00Z",
+            "resetsAtEpochSeconds": 1767862800,
+            "resetAfterSeconds": 604800,
+            "pacing": null
+          },
+          {
+            "scope": "fixture-model",
+            "kind": "session",
+            "usedPercent": 100,
+            "remainingPercent": 0,
+            "windowSeconds": 18000,
+            "resetsAt": null,
+            "resetsAtEpochSeconds": null,
+            "resetAfterSeconds": null,
+            "pacing": null
+          }
+        ],
+        "credits": null
+      },
+      "error": null
+    },
+    {
+      "number": 2,
+      "alias": "lab",
+      "email": "lab@example.invalid",
+      "accountId": "fixture-2",
+      "fetchedAt": "2026-01-01T09:00:00Z",
+      "usage": {
+        "plan": null,
+        "allowed": false,
+        "limitReached": true,
+        "windows": [
+          {
+            "scope": "codex",
+            "kind": "primary",
+            "usedPercent": 100,
+            "remainingPercent": 0,
+            "windowSeconds": null,
+            "resetsAt": null,
+            "resetsAtEpochSeconds": null,
+            "resetAfterSeconds": null,
+            "pacing": null
+          }
+        ],
+        "credits": null,
+        "unmeasuredWindows": [
+          {
+            "scope": "fixture-model",
+            "kind": "weekly",
+            "windowSeconds": 604800,
+            "resetsAt": "2026-01-08T09:00:00Z",
+            "resetsAtEpochSeconds": 1767862800,
+            "resetAfterSeconds": 604800
+          }
+        ]
+      },
+      "error": null
+    }
+  ]
+}

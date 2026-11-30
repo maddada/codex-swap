@@ -42,6 +42,11 @@ fn emit(value: Value, output: &Output, message: String) -> Result<()> {
 /// The user requested portable account export/import for backup and migration.
 /// Backups contain plaintext credentials and portable account metadata; imports create fresh homes without transplanting machine-local paths, configuration or conversation history.
 pub fn export(cli: &Cli, file: &Path, identifier: Option<&str>, output: &Output) -> Result<()> {
+    // JSON needs a Unicode filename. Check before creating a plaintext backup.
+    let reported_path = output
+        .json
+        .then(|| serde_json::to_value(file))
+        .transpose()?;
     let store = Store::open(cli)?;
     let accounts = match identifier {
         Some(identifier) => vec![store.resolve(identifier)?],
@@ -95,9 +100,12 @@ pub fn export(cli: &Cli, file: &Path, identifier: Option<&str>, output: &Output)
         "Backup contains plaintext login credentials. Keep it private; settings and conversation history are not included."
     );
     emit(
-        json!({"schemaVersion": 1, "exported": count, "file": file, "containsPlaintextCredentials": true}),
+        json!({"schemaVersion": 1, "exported": count, "file": reported_path, "containsPlaintextCredentials": true}),
         output,
-        format!("Exported {count} account(s) to {}", file.display()),
+        format!(
+            "Exported {count} account(s) to {}",
+            fsutil::display_path(file)
+        ),
     )
 }
 

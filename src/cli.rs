@@ -8,7 +8,8 @@ use std::{ffi::OsString, path::PathBuf};
 #[command(
     name = "xswap",
     version,
-    about = "Run Codex with separate accounts and shared conversations"
+    about = "Run Codex with separate accounts and shared conversations",
+    after_help = "Run xswap with no arguments in a terminal to open the interactive dashboard."
 )]
 pub struct Cli {
     /// Account registry directory (never put this inside a source repository).
@@ -52,15 +53,36 @@ impl Cli {
 
 #[derive(Subcommand)]
 pub enum Action {
+    /// Open the interactive account and quota dashboard.
+    Tui {
+        /// Display quota from a saved usage --json report; refresh rereads this file.
+        #[arg(long, value_name = "FILE")]
+        from_json: Option<PathBuf>,
+    },
     /// Save an independent snapshot of the current login, or sign into a new account.
     Add(Add),
     /// List accounts, identities, login state and launch directories (no quota requests).
     List(Output),
+    /// Monitor saved reset-credit policies. Open the dashboard's Reset menu to configure an account.
+    Reset {
+        #[command(subcommand)]
+        action: ResetAction,
+    },
     /// Fetch Codex quota percentages, reset windows and pacing.
     Usage {
         account: Option<String>,
+        /// Include every saved account, including disabled accounts.
         #[arg(long, conflicts_with = "account")]
         all: bool,
+        /// Show one line per account with scoped quotas, remaining percentages and UTC resets.
+        #[arg(long, conflicts_with = "json")]
+        compact: bool,
+        /// Fetch credit details and include the earliest reported voucher expiry in JSON.
+        #[arg(long, requires = "json", conflicts_with = "from_json")]
+        credit_expiry: bool,
+        /// Display a saved xswap usage --json report offline.
+        #[arg(long, value_name = "FILE", requires = "compact", conflicts_with_all = ["all", "account"])]
+        from_json: Option<PathBuf>,
         #[command(flatten)]
         output: Output,
     },
@@ -150,10 +172,13 @@ pub enum Action {
         #[command(flatten)]
         output: Output,
     },
-    /// Show the saved global default account.
+    /// Show the current main-home login (local credentials only).
     Status(Output),
     /// Activate an account for bare Codex and future xswap launches; no account rotates to the next enabled account.
     Switch {
+        /// Confirm, restart and resume verified local Codex sessions (Linux, tmux).
+        #[arg(long, conflicts_with = "stop_codex")]
+        restart_sessions: bool,
         /// Slot number, alias, email, or 'default' for the original Codex home.
         account: Option<String>,
         #[command(flatten)]
@@ -171,14 +196,47 @@ pub enum Action {
         #[arg(long)]
         device_auth: bool,
     },
+    /// Explain the account and CODEX_HOME a run here would select (offline).
+    Resolve {
+        /// Explicit slot, alias, email, or 'default' for the original account.
+        account: Option<String>,
+        #[command(flatten)]
+        output: Output,
+    },
+    #[cfg(target_os = "linux")]
+    #[command(hide = true)]
+    ResumeSwitched {
+        slot: u32,
+        owner: String,
+        uuid: String,
+    },
     /// Launch the selected account; everything after -- goes directly to Codex.
     Run {
+        /// Launch an interactive no-daemon Codex with shared history for a later switch and resume (Linux).
+        #[arg(long)]
+        restartable: bool,
         account: Option<String>,
+        /// Choose an enabled saved account in the terminal for this launch only.
+        #[arg(long, conflicts_with = "account")]
+        pick: bool,
         /// Share transcripts, archives, history, session index and SQLite state.
         #[arg(long)]
         share_history: bool,
         #[arg(last = true)]
         args: Vec<OsString>,
+    },
+}
+
+#[derive(Subcommand)]
+pub enum ResetAction {
+    // Cancellable read-only worker for the dashboard. The selected identity is sent via stdin.
+    #[command(hide = true)]
+    ReadInventory,
+    /// Monitor explicitly enabled accounts in this terminal until Ctrl-C.
+    Watch {
+        /// Evaluate enabled policies once, then exit. Auto policies can redeem one credit per account.
+        #[arg(long)]
+        once: bool,
     },
 }
 
@@ -196,7 +254,7 @@ pub enum ConfigAction {
     Unset { key: String },
 }
 
-#[derive(Args)]
+#[derive(Args, Default)]
 pub struct Add {
     #[arg(long)]
     pub alias: Option<String>,
@@ -223,7 +281,7 @@ pub struct Add {
     pub output: Output,
 }
 
-#[derive(Args)]
+#[derive(Args, Default)]
 pub struct Output {
     #[arg(long, global = true)]
     pub json: bool,

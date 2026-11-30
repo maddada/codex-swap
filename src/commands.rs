@@ -91,7 +91,7 @@ pub fn list(cli: &Cli, output: &Output) -> Result<()> {
         .map(|a| view(&store, a, live.as_ref()))
         .collect();
     if output.json {
-        emit(&json!({"schemaVersion": 1, "accounts": accounts}))?;
+        emit(&json!({"schemaVersion": 1, "accounts": serde_json::to_value(accounts)?}))?;
     } else if accounts.is_empty() {
         println!("No saved accounts. Use xswap add or xswap add --login.");
     } else {
@@ -110,7 +110,7 @@ pub fn status(cli: &Cli, output: &Output) -> Result<()> {
         .map(|a| view(&store, a, selected.as_ref()));
     if output.json {
         emit(
-            &json!({"schemaVersion": 1, "active": active, "defaultHome": store.data.main_home,
+            &json!({"schemaVersion": 1, "active": serde_json::to_value(active)?, "defaultHome": serde_json::to_value(&store.data.main_home)?,
             "usesOriginalDefault": selected.as_ref().is_some_and(|active| store.main_account().is_some_and(|original| original.number == active.number)), "launchDefault": store.data.default}),
         )?;
     } else if let Some(active) = active {
@@ -130,6 +130,65 @@ pub fn status(cli: &Cli, output: &Output) -> Result<()> {
     Ok(())
 }
 
+pub fn resolve(cli: &Cli, identifier: Option<&str>, output: &Output) -> Result<()> {
+    let store = Store::open(cli)?;
+    let selection = store.selected_for_run(identifier)?;
+    let live = selection.live.as_ref();
+    let global = live.map(|a| a.number);
+    let account = selection.account.as_ref().map(|a| view(&store, a, live));
+    if output.json {
+        // Canonical homes can contain non-UTF-8 path components on Unix.
+        // Convert fallibly before writing any part of the JSON response.
+        return emit(&json!({
+            "schemaVersion": 1,
+            "mainHome": serde_json::to_value(&store.data.main_home)?,
+            "globalAccount": global,
+            "launchDefault": store.data.default,
+            "source": selection.source,
+            "mappedDirectory": serde_json::to_value(selection.mapped_directory)?,
+            "selectedAccount": serde_json::to_value(account)?,
+            "codexHome": serde_json::to_value(selection.home)?
+        }));
+    }
+
+    println!(
+        "Global login (matched slot): {}",
+        global.map_or_else(|| "no match".into(), |n| n.to_string())
+    );
+    println!(
+        "Saved launch default: {}",
+        store
+            .data
+            .default
+            .map_or_else(|| "unset".into(), |n| n.to_string())
+    );
+    println!("Selection source: {}", selection.source);
+    if let Some(path) = selection.mapped_directory {
+        print_path("Matched directory", &path);
+    }
+    if let Some(a) = account {
+        let name = a
+            .alias
+            .as_deref()
+            .or(a.email.as_deref())
+            .unwrap_or("unnamed");
+        println!(
+            "Selected account: {} {} ({})",
+            a.number,
+            name.escape_default(),
+            a.login_status
+        );
+    } else {
+        println!("Selected account: use main home directly");
+    }
+    print_path("Run CODEX_HOME", &selection.home);
+    Ok(())
+}
+
+fn print_path(label: &str, path: &std::path::Path) {
+    println!("{label}: {}", fsutil::display_path(path));
+}
+
 pub fn select_global(cli: &Cli, identifier: Option<&str>) -> Result<()> {
     crate::account_state::select_global(cli, identifier)
 }
@@ -142,7 +201,28 @@ pub fn switch(cli: &Cli, identifier: Option<&str>, output: &Output) -> Result<()
 pub fn remove(cli: &Cli, identifier: &str, output: &Output) -> Result<()> {
     let mut store = Store::open(cli)?;
     let account = store.resolve(identifier)?;
+    let retained = output
+        .json
+        .then(|| serde_json::to_value(&account.home))
+        .transpose()?;
+    remove_from_store(&mut store, &account)?;
+    if output.json {
+        emit(&json!({"schemaVersion": 1, "removed": account.number, "retainedHome": retained}))?;
+    } else {
+        println!(
+            "Removed slot {}. Credentials and history remain at {}",
+            account.number,
+            fsutil::display_path(&account.home)
+        );
+    }
+    Ok(())
+}
+
+/// Unregister the verified selection while the registry lock is still held.
+pub fn remove_from_store(store: &mut Store, account: &Account) -> Result<()> {
+    let _reset = crate::reset::lock_registration_change(store, account)?;
     let _lease = store.lease(&account.home, false)?;
+    crate::reset::forget_account(store, account)?;
     store.data.accounts.retain(|a| a.number != account.number);
     store
         .data
@@ -154,19 +234,7 @@ pub fn remove(cli: &Cli, identifier: &str, output: &Output) -> Result<()> {
     if store.data.original_account == Some(account.number) {
         store.data.original_account = None;
     }
-    store.save()?;
-    if output.json {
-        emit(
-            &json!({"schemaVersion": 1, "removed": account.number, "retainedHome": account.home}),
-        )?;
-    } else {
-        println!(
-            "Removed slot {}. Credentials and history remain at {}",
-            account.number,
-            account.home.display()
-        );
-    }
-    Ok(())
+    store.save()
 }
 
 pub fn add(cli: &Cli, args: &Add) -> Result<()> {
@@ -264,17 +332,31 @@ pub fn rename(cli: &Cli, identifier: &str, alias: Option<String>, output: &Outpu
 
 pub fn set_enabled(cli: &Cli, identifier: &str, enabled: bool, output: &Output) -> Result<()> {
     let mut store = Store::open(cli)?;
-    let mut account = store.resolve(identifier)?;
+    let account = store.resolve(identifier)?;
+    let account = set_enabled_in_store(&mut store, account, enabled)?;
+    account_result(&store, &account, output)
+}
+
+pub fn set_enabled_in_store(
+    store: &mut Store,
+    mut account: Account,
+    enabled: bool,
+) -> Result<Account> {
+    let _reset = if !enabled {
+        crate::reset::lock_registration_change(store, &account)?
+    } else {
+        None
+    };
     let _lease = store.lease(&account.home, false)?;
     account.enabled = enabled;
     store.replace(account.clone())?;
-    account_result(&store, &account, output)
+    Ok(account)
 }
 
 fn account_result(store: &Store, account: &Account, output: &Output) -> Result<()> {
     let account = view(store, account, store.observe_live_account().as_ref());
     if output.json {
-        emit(&json!({"schemaVersion": 1, "account": account}))
+        emit(&json!({"schemaVersion": 1, "account": serde_json::to_value(account)?}))
     } else {
         human(&account);
         Ok(())

@@ -577,3 +577,193 @@ fn refused_as_in_use(output: &std::process::Output) -> bool {
     let stderr = String::from_utf8_lossy(&output.stderr);
     stderr.contains("busy") || stderr.contains("Codex is running (PID ")
 }
+
+#[test]
+fn interrupted_purge_preparation_restores_the_registry_and_homes_before_reading() {
+    let fixture = Fixture::new();
+    let profiles = fixture.data.join("accounts");
+    let home = profiles.join("managed");
+    private_directory(&home);
+    write_private(&home.join("auth.json"), b"original contents");
+    fixture.registry(json!([{"number":1, "alias":"retained", "home": home,
+        "managed":true, "shareHistory":false, "identity":null}]));
+    let quarantine = fixture.data.join(".purge-accounts-fixture");
+    private_directory(&quarantine);
+    fs::rename(&profiles, quarantine.join("accounts")).unwrap();
+    write_private(&quarantine.join("reset-policies.json"), b"{}");
+    fs::rename(
+        fixture.data.join("accounts.json"),
+        quarantine.join("accounts.json"),
+    )
+    .unwrap();
+    write_private(
+        &fixture.data.join(".xswap-purge.json"),
+        br#"{"quarantine":".purge-accounts-fixture","committed":false}"#,
+    );
+    let result = fixture.command(&["list", "--json"]).output().unwrap();
+    assert!(result.status.success(), "{result:?}");
+    assert_eq!(
+        serde_json::from_slice::<Value>(&result.stdout).unwrap()["accounts"][0]["alias"],
+        "retained"
+    );
+    assert_eq!(
+        fs::read(home.join("auth.json")).unwrap(),
+        b"original contents"
+    );
+    assert!(!fixture.data.join(".xswap-purge.json").exists());
+    assert_eq!(
+        fs::read(fixture.data.join("reset-policies.json")).unwrap(),
+        b"{}"
+    );
+    assert!(!quarantine.exists());
+}
+
+#[cfg(unix)]
+#[test]
+fn failed_purge_cleanup_retires_all_registrations_and_is_retryable() {
+    use std::os::unix::fs::PermissionsExt;
+    if unsafe { libc::geteuid() } == 0 {
+        return;
+    }
+    let fixture = Fixture::new();
+    let homes = fixture.data.join("accounts");
+    let mut accounts = Vec::new();
+    for (number, name) in [(1, "alpha"), (2, "beta")] {
+        let home = homes.join(name);
+        private_directory(&home);
+        write_private(&home.join("auth.json"), b"synthetic credentials");
+        accounts.push(json!({
+            "number":number, "alias":name, "home":home,
+            "managed":true, "shareHistory":false, "identity":null,
+        }));
+    }
+    let blocked = homes.join("beta/blocked");
+    private_directory(&blocked);
+    write_private(&blocked.join("keep"), b"protected test data");
+    fs::set_permissions(&blocked, fs::Permissions::from_mode(0o500)).unwrap();
+    fixture.registry(json!(accounts));
+    let result = fixture.purge();
+    assert!(!result.status.success(), "{result:?}");
+    assert!(String::from_utf8_lossy(&result.stderr).contains("purge committed"));
+    let journal = fixture.data.join(".xswap-purge.json");
+    let entry: Value = serde_json::from_slice(&fs::read(&journal).unwrap()).unwrap();
+    assert_eq!(entry["committed"], true);
+    let quarantine = fixture.data.join(entry["quarantine"].as_str().unwrap());
+    let result = fixture.command(&["list", "--json"]).output().unwrap();
+    assert!(result.status.success(), "{result:?}");
+    assert_eq!(
+        serde_json::from_slice::<Value>(&result.stdout).unwrap()["accounts"],
+        json!([])
+    );
+    assert!(!homes.exists());
+    fs::set_permissions(
+        quarantine.join("accounts/beta/blocked"),
+        fs::Permissions::from_mode(0o700),
+    )
+    .unwrap();
+    assert!(fixture.purge().status.success());
+    assert!(!quarantine.exists());
+    assert!(!journal.exists());
+}
+
+#[test]
+fn purge_removes_completed_history_and_identifies_unresolved_or_unrelated_files() {
+    let fixture = Fixture::new();
+    fixture.registry(json!([]));
+    let reset = fixture.data.join("reset");
+    private_directory(&reset);
+    let completed = reset.join(format!("{}.json", "a".repeat(64)));
+    let unresolved = reset.join(format!("{}.json", "b".repeat(64)));
+    let ambiguous = reset.join(format!("{}.json", "c".repeat(64)));
+    let malformed = fixture.data.join("resume-Xy7Vw8.json");
+    let receipt = fixture.data.join("resume-AaBbCc.json");
+    let status = reset.join("last-check.json");
+    write_private(
+        &completed,
+        br#"{"pending":null,"lastCredit":"sample","depleted":[]}"#,
+    );
+    let pending = br#"{"pending":{"credit_id":"sample","request":"original-key","expires_at":null,"depleted":[]},"lastCredit":null,"depleted":[]}"#;
+    write_private(&unresolved, pending);
+    write_private(
+        &ambiguous,
+        br#"{"pending":null,"lastCredit":"sample","depleted":[],"unconfirmed":true}"#,
+    );
+    write_private(&malformed, br#"{"project":"user notes"}"#);
+    write_private(
+        &status,
+        br#"{"last_check":100,"decisions":{"sample":"notification"},"slots":{}}"#,
+    );
+    write_private(&receipt, &serde_json::to_vec(&json!({
+        "mainHome": "/demo/main", "targetSlot": 1, "attach": "tmux -S /tmp/demo attach-session -t demo",
+        "sessions": [{"uuid":"aaaaaaaa-bbbb-cccc-dddd-eeeeeeeeeeee","cwd":"/demo/project","oldPid":123,"terminal":"/dev/pts/1"}]
+    })).unwrap());
+    let output = fixture.purge();
+    assert!(output.status.success(), "{output:?}");
+    let report: Value = serde_json::from_slice(&output.stdout).unwrap();
+    assert_eq!(report["historyFilesRemoved"], 3);
+    assert_eq!(
+        report["retainedResetJournals"],
+        json!([unresolved, ambiguous])
+    );
+    assert!(ambiguous.exists());
+    assert_eq!(report["unrecognizedHistoryFiles"], json!([malformed]));
+    for path in [completed, receipt, status] {
+        assert!(!path.exists());
+    }
+    assert_eq!(fs::read(unresolved).unwrap(), pending);
+    assert!(malformed.exists());
+    assert!(reset.join("watch.lock").exists());
+    assert!(reset.join(format!("{}.lock", "a".repeat(64))).exists());
+    assert!(fixture.purge().status.success());
+}
+
+#[test]
+fn a_running_monitor_or_redemption_blocks_purge_before_it_changes_anything() {
+    use fs2::FileExt;
+    for name in ["watch.lock".to_owned(), format!("{}.lock", "a".repeat(64))] {
+        let fixture = Fixture::new();
+        fixture.registry(json!([]));
+        let reset = fixture.data.join("reset");
+        private_directory(&reset);
+        let path = reset.join(name);
+        write_private(&path, b"");
+        let lock = fs::OpenOptions::new()
+            .read(true)
+            .write(true)
+            .open(&path)
+            .unwrap();
+        lock.try_lock_exclusive().unwrap();
+        let result = fixture.purge();
+        assert!(!result.status.success());
+        assert!(String::from_utf8_lossy(&result.stderr).contains("reset"));
+        assert!(fixture.data.join("accounts.json").exists());
+        drop(lock);
+        assert!(fixture.purge().status.success());
+        assert!(path.exists());
+    }
+}
+
+#[test]
+fn interrupted_purge_restores_files_to_their_original_history_directory() {
+    let fixture = Fixture::new();
+    private_directory(&fixture.data.join("reset"));
+    let staged = fixture.data.join(".purge-accounts-fixture");
+    private_directory(&staged);
+    write_private(&staged.join("last-check.json"), b"original status");
+    write_private(&staged.join("resume-aabbcc.json"), b"original receipt");
+    write_private(
+        &fixture.data.join(".xswap-purge.json"),
+        br#"{"quarantine":".purge-accounts-fixture","committed":false,"history":["last-check.json","resume-aabbcc.json"]}"#,
+    );
+    let result = fixture.command(&["list"]).output().unwrap();
+    assert!(result.status.success(), "{result:?}");
+    assert_eq!(
+        fs::read(fixture.data.join("reset/last-check.json")).unwrap(),
+        b"original status"
+    );
+    assert_eq!(
+        fs::read(fixture.data.join("resume-aabbcc.json")).unwrap(),
+        b"original receipt"
+    );
+    assert!(!staged.exists());
+}
