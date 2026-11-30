@@ -18,6 +18,7 @@ import sys
 import tempfile
 import termios
 import time
+import traceback
 import unittest
 
 BINARY = Path(__file__).resolve().parents[1] / "target/debug/xswap"
@@ -57,6 +58,37 @@ def stop_terminal(child):
             os.killpg(child.pid, signal.SIGKILL)
         except ProcessLookupError:
             pass
+
+@contextmanager
+def attached_terminal(argv, env, *, size=None, capture_stdout=False):
+    master, slave = pty.openpty()
+    child = None
+    try:
+        if size is not None:
+            fcntl.ioctl(slave, termios.TIOCSWINSZ, struct.pack("HHHH", *size, 0, 0))
+        original = termios.tcgetattr(slave)
+        child = terminal_command(argv, env=env, stdin=slave, stderr=slave,
+                                 stdout=subprocess.PIPE if capture_stdout else slave)
+        yield child, master, slave, original
+    finally:
+        failure = sys.exc_info()[1]
+        if failure is not None and os.environ.get("CI"):
+            traceback.print_exception(type(failure), failure, failure.__traceback__, file=sys.stderr)
+        if child is not None:
+            stop_terminal(child)
+        # Release both ends before waiting. BSD can hold an exiting PTY writer
+        # in terminal drain until the master has been closed.
+        os.close(master)
+        os.close(slave)
+        if child is not None:
+            if child.stdout is not None:
+                child.stdout.close()
+            try:
+                child.wait(timeout=3)
+            except subprocess.TimeoutExpired:
+                if failure is None:
+                    raise
+                print("PTY child did not exit within 3s of cleanup", file=sys.stderr, flush=True)
 
 
 class Accounts(unittest.TestCase):
@@ -106,29 +138,21 @@ class Accounts(unittest.TestCase):
 
 class Picker(Accounts):
     def prompt(self, answer, while_waiting=None):
-        master, slave = pty.openpty()
-        self.addCleanup(os.close, slave)
-        self.addCleanup(os.close, master)
-        original = termios.tcgetattr(slave)
-
-        with terminal_command([BINARY, "run", "--pick", "--", "resume", "literal --switch-to"],
-                              env=self.env, stdin=slave, stderr=slave, stdout=subprocess.PIPE) as child:
-            try:
-                terminal = Terminal(master)
-                terminal.wait("Enter to cancel")
-                self.assertIn(b"user=member-1", terminal.data)
-                self.assertIn(b"user=member-2", terminal.data)
-                if while_waiting:
-                    while_waiting()
-                os.write(master, answer)
-                out, _ = child.communicate(timeout=5)
-                if sys.platform == "darwin":
-                    self.assertNotEqual(child.returncode, 125, "terminal modes were not restored")
-                else:
-                    self.assertEqual(termios.tcgetattr(slave), original)
-                return child.returncode, out.decode().splitlines()
-            finally:
-                stop_terminal(child)
+        argv = [BINARY, "run", "--pick", "--", "resume", "literal --switch-to"]
+        with attached_terminal(argv, self.env, capture_stdout=True) as (child, master, slave, original):
+            terminal = Terminal(master)
+            terminal.wait("Enter to cancel")
+            self.assertIn(b"user=member-1", terminal.data)
+            self.assertIn(b"user=member-2", terminal.data)
+            if while_waiting:
+                while_waiting()
+            os.write(master, answer)
+            out, _ = child.communicate(timeout=5)
+            if sys.platform == "darwin":
+                self.assertNotEqual(child.returncode, 125, "terminal modes were not restored")
+            else:
+                self.assertEqual(termios.tcgetattr(slave), original)
+            return child.returncode, out.decode().splitlines()
 
     def test_select_and_cancel(self):
         before = self.saved.read_bytes()
@@ -178,7 +202,7 @@ class Terminal:
     def wait(self, label, timeout=5):
         end = time.monotonic() + timeout
         while label.encode() not in self.data[self.since_input:]:
-            if not self.read(max(0, end - time.monotonic())):
+            if time.monotonic() >= end or not self.read(max(0, end - time.monotonic())):
                 raise AssertionError(f"Missing {label!r}: {self.plain()[-1000:]}")
 
     def plain(self):
@@ -192,14 +216,16 @@ class Terminal:
         frame = self.data.rsplit(b"\x1b[2J", 1)[-1]
         return self.control.sub("", frame.decode(errors="replace"))
 
-    def frame_containing(self, text):
+    def frame_containing(self, text, *, fresh=False):
         """A terminal read may end in the middle of a freshly painted frame."""
         end = time.monotonic() + 5
         while True:
-            frame = self.frame_text()
+            raw = self.data[self.since_input:] if fresh else self.data
+            _, clear, current = raw.rpartition(b"\x1b[2J")
+            frame = self.control.sub("", current.decode(errors="replace")) if clear else ""
             if text in frame:
                 return frame
-            if not self.read(max(0, end - time.monotonic())):
+            if time.monotonic() >= end or not self.read(max(0, end - time.monotonic())):
                 raise AssertionError(f"Missing {text!r} in current frame: {frame}")
 
     def wait_focused(self, label):
@@ -217,7 +243,7 @@ class Terminal:
                     labelled.add(y)
             if marked & labelled:
                 return
-            if not self.read(max(0, end - time.monotonic())):
+            if time.monotonic() >= end or not self.read(max(0, end - time.monotonic())):
                 raise AssertionError(f"No focus on {label!r}: {self.frame_text()}")
 
     def open_picker(self, action):
@@ -247,7 +273,7 @@ class Terminal:
                 offset = text.find(label)
                 if offset >= 0 and (text.strip() == label or within_text or label.startswith("slot-")):
                     return int(col) + offset, int(row)
-            if not self.read(max(0, end - time.monotonic())):
+            if time.monotonic() >= end or not self.read(max(0, end - time.monotonic())):
                 raise AssertionError(f"Missing click target {label!r}: {self.plain()[-1000:]}")
 
     def click(self, label, *, within_text=False):
@@ -341,36 +367,32 @@ class Dashboard(Accounts):
 
     @contextmanager
     def screen(self, *args, width=100, height=25):
-        master, slave = pty.openpty()
-        self.addCleanup(os.close, slave)
-        self.addCleanup(os.close, master)
-        fcntl.ioctl(slave, termios.TIOCSWINSZ, struct.pack("HHHH", height, width, 0, 0))
-        original = termios.tcgetattr(slave)
         env = dict(self.env, TERM="xterm-256color")
         env.setdefault("HTTPS_PROXY", "http://127.0.0.1:9")
-        with terminal_command([BINARY, *args], env=env, stdin=slave, stderr=slave,
-                              stdout=slave) as child:
+        with attached_terminal([BINARY, *args], env, size=(height, width)) as (child, master, slave, original):
             terminal = Terminal(master)
+            terminal.wait("Switch account...")
+            self.assertIn(b"\x1b[?1049h", terminal.data)
             try:
-                terminal.wait("Switch account...")
-                self.assertIn(b"\x1b[?1049h", terminal.data)
                 yield terminal
-                deadline = time.monotonic() + 5
-                while child.poll() is None:
-                    self.assertLess(time.monotonic(), deadline, terminal.plain()[-1200:])
-                    terminal.read(0.05)
-                self.exitcode = child.returncode
-                while terminal.read(0):
-                    pass
-                self.output = bytes(terminal.data)
-                if sys.platform == "darwin":
-                    self.assertNotEqual(child.returncode, 125, "terminal modes were not restored")
-                else:
-                    self.assertEqual(termios.tcgetattr(slave), original)
-                for restore in (b"\x1b[?1049l", b"\x1b[?1006l", b"\x1b[?25h"):
-                    self.assertIn(restore, self.output)
-            finally:
-                stop_terminal(child)
+            except Exception:
+                if os.environ.get("CI"):
+                    print("Last PTY frame:", terminal.frame_text()[-1800:], file=sys.stderr, flush=True)
+                raise
+            deadline = time.monotonic() + 5
+            while child.poll() is None:
+                self.assertLess(time.monotonic(), deadline, terminal.plain()[-1200:])
+                terminal.read(0.05)
+            self.exitcode = child.returncode
+            while terminal.read(0):
+                pass
+            self.output = bytes(terminal.data)
+            if sys.platform == "darwin":
+                self.assertNotEqual(child.returncode, 125, "terminal modes were not restored")
+            else:
+                self.assertEqual(termios.tcgetattr(slave), original)
+            for restore in (b"\x1b[?1049l", b"\x1b[?1006l", b"\x1b[?25h"):
+                self.assertIn(restore, self.output)
 
     def test_click_account_and_run(self):
         before = self.saved.read_bytes()
@@ -546,8 +568,8 @@ class Dashboard(Accounts):
             # Scroll the compact home below the first account, then pick a card.
             for _ in range(10):
                 t.send(b"\x1b[6~")
-                t.wait("Q quit")
-                visible = re.findall(r"slot-\d+", t.frame_text())
+                frame = t.frame_containing("Q quit", fresh=True)
+                visible = re.findall(r"slot-\d+", frame)
                 if visible and "slot-1" not in visible:
                     break
             self.assertTrue(visible)
@@ -560,18 +582,17 @@ class Dashboard(Accounts):
             t.wait_focused("[slot-10]")
             t.send(b"\x1b[H")
             t.wait_focused("[slot-1]")
-            t.wait("Esc back")
-            first_page = re.findall(r"Quota note \d+", t.frame_text())
+            frame = t.frame_containing("Esc back", fresh=True)
+            first_page = re.findall(r"Quota note \d+", frame)
             self.assertTrue(first_page, t.frame_text())
             t.send(b"\x1b[6~")
-            t.wait("Esc back")
-            second_page = re.findall(r"Quota note \d+", t.frame_text())
+            frame = t.frame_containing("Esc back", fresh=True)
+            second_page = re.findall(r"Quota note \d+", frame)
             self.assertTrue(second_page, t.frame_text())
             self.assertNotIn(first_page[0], second_page)
             t.wait_focused(second_page[0])
             t.send(b"\x1b[<65;8;8M")  # Wheel down within the oversized card.
-            t.wait("Esc back")
-            self.assertNotIn(second_page[0], t.frame_text())
+            self.assertNotIn(second_page[0], t.frame_containing("Esc back", fresh=True))
             t.send(b"\x1b[B")
             t.wait_focused("[slot-2]")
             t.send(b"q")
@@ -579,8 +600,8 @@ class Dashboard(Accounts):
             t.open_picker("Switch account...")
             t.wait("Switch to which account?")
             t.send(b"\x1b[6~")  # Page down far enough to scroll off the first card.
-            t.wait("Esc back")
-            visible = set(re.findall(r"slot-\d+", t.frame_text()))
+            frame = t.frame_containing("Esc back", fresh=True)
+            visible = set(re.findall(r"slot-\d+", frame))
             self.assertTrue(visible)
             self.assertNotIn("slot-1", visible)
             t.send(b"\r")  # Reveal the hidden selection without executing it.
