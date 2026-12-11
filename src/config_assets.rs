@@ -11,6 +11,7 @@ use std::{
 
 mod controlled;
 mod layers;
+pub(crate) use layers::local_tui;
 #[cfg(test)]
 mod tests;
 
@@ -334,6 +335,10 @@ impl SharedAssets<'_> {
         }
         Ok(())
     }
+}
+
+pub(crate) fn launch_directory(args: &[OsString]) -> PathBuf {
+    layers::invocation(args, Path::new(".")).cwd
 }
 
 /// Keep the config symlinks editable and let Codex retain its normal layer precedence.

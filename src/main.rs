@@ -4,13 +4,23 @@ mod backup;
 mod cli;
 mod commands;
 mod config_assets;
+mod dashboard;
+mod dashboard_usage;
 mod fsutil;
 mod launch;
+#[cfg(unix)]
+mod launcher;
 mod login_staging;
 mod maintenance;
 mod mappings;
+mod picker;
 mod platform;
 mod preferences;
+mod reset;
+mod reset_client;
+#[cfg(target_os = "linux")]
+mod restart;
+mod restart_receipt;
 mod sharing;
 mod store;
 mod upgrade;
@@ -26,13 +36,38 @@ use cli::{Action, Cli};
 
 fn execute(cli: &Cli) -> anyhow::Result<()> {
     match &cli.command {
+        Action::Tui { from_json } => picker::dashboard(cli, from_json.as_deref()),
         Action::Add(args) => commands::add(cli, args),
         Action::List(output) => commands::list(cli, output),
+        Action::Reset {
+            action: cli::ResetAction::Watch { once },
+        } => reset::watch(cli, *once),
+        Action::Reset {
+            action: cli::ResetAction::ReadInventory,
+        } => {
+            let account = serde_json::from_reader(std::io::stdin().lock())?;
+            let inventory = reset_client::read(cli, &account).map_err(|e| format!("{e:#}"));
+            serde_json::to_writer(std::io::stdout().lock(), &inventory)?;
+            Ok(())
+        }
         Action::Usage {
             account,
             all,
+            compact,
+            credit_expiry,
+            from_json,
             output,
-        } => usage::show(cli, account.as_deref(), *all, output),
+        } => match from_json {
+            Some(path) => usage::show_snapshot(path),
+            None => usage::show(
+                cli,
+                account.as_deref(),
+                *all,
+                output,
+                *compact,
+                *credit_expiry,
+            ),
+        },
         Action::Rename {
             account,
             alias,
@@ -71,22 +106,50 @@ fn execute(cli: &Cli) -> anyhow::Result<()> {
         Action::Upgrade => upgrade::run(),
         Action::Purge { yes, output } => maintenance::purge(cli, *yes, output),
         Action::Status(output) => commands::status(cli, output),
-        Action::Switch { account, output } => commands::switch(cli, account.as_deref(), output),
+        Action::Switch {
+            account, output, ..
+        } => commands::switch(cli, account.as_deref(), output),
         Action::Remove { account, output } => commands::remove(cli, account, output),
         Action::Login {
             account,
             device_auth,
         } => launch::login(cli, account, *device_auth),
+        Action::Resolve { account, output } => commands::resolve(cli, account.as_deref(), output),
+        #[cfg(target_os = "linux")]
+        Action::ResumeSwitched { slot, owner, uuid } => restart::resume(cli, *slot, owner, uuid),
         Action::Run {
+            restartable,
             account,
+            pick,
             share_history,
             args,
-        } => launch::run(cli, account.as_deref(), *share_history, args),
+        } => {
+            let mode = if *restartable {
+                launch::Mode::Restartable
+            } else if *share_history {
+                launch::Mode::ShareHistory
+            } else {
+                launch::Mode::Account
+            };
+            launch::run(cli, account.as_deref(), *pick, mode, args)
+        }
     }
 }
 
 fn main() {
-    let cli = Cli::parse_from(cli::arguments());
+    #[cfg(unix)]
+    if launcher::invoked_as_codex() {
+        if let Err(error) = launcher::run() {
+            eprintln!("codex: {error:#}");
+            std::process::exit(1);
+        }
+        return;
+    }
+    let mut args = cli::arguments();
+    if args.len() == 1 && picker::interactive_terminal() {
+        args.push("tui".into());
+    }
+    let cli = Cli::parse_from(args);
     if let Err(error) = execute(&cli) {
         eprintln!("xswap: {error:#}");
         std::process::exit(1);

@@ -58,36 +58,71 @@ fn check_overrides(args: &[OsString], shared: bool) -> Result<()> {
     Ok(())
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub enum Mode {
+    Account,
+    ShareHistory,
+    Restartable,
+    #[cfg(unix)]
+    Launcher,
+}
+
 pub fn run(
     cli: &Cli,
     identifier: Option<&str>,
-    share_history: bool,
+    pick: bool,
+    mode: Mode,
     args: &[OsString],
 ) -> Result<()> {
-    let mut store = Store::open(cli)?;
-    let mut selected = store.selected_for_run(identifier)?;
-    let live = store.observe_live_account();
-    let effective = selected
-        .as_ref()
-        .map(|a| store.effective_account(a, live.as_ref()));
-    let home = effective
-        .as_ref()
-        .map(|a| a.home.clone())
-        .unwrap_or_else(|| store.data.main_home.clone());
-    let shared = share_history
+    let (store, picked) = if pick {
+        let (store, number) = crate::picker::choose(cli)?;
+        (store, Some(number.to_string()))
+    } else {
+        (Store::open(cli)?, None)
+    };
+    run_in_store(cli, store, picked.as_deref().or(identifier), mode, args)
+}
+
+pub fn run_in_store(
+    cli: &Cli,
+    mut store: Store,
+    identifier: Option<&str>,
+    mode: Mode,
+    args: &[OsString],
+) -> Result<()> {
+    if mode == Mode::Restartable {
+        #[cfg(target_os = "linux")]
+        crate::restart::validate_launch(args)?;
+        #[cfg(not(target_os = "linux"))]
+        bail!("restartable sessions require Linux");
+    }
+    let local_tui = config_assets::local_tui(args);
+    let selection =
+        if identifier.is_none() && local_tui && !store.data.directory_mappings.is_empty() {
+            store.selected_for_run_in(None, &config_assets::launch_directory(args))?
+        } else {
+            store.selected_for_run(identifier)?
+        };
+    let selected = selection.account;
+    let home = selection.home;
+    let share_requested = matches!(mode, Mode::ShareHistory | Mode::Restartable);
+    let shared = share_requested
         || selected.as_ref().is_some_and(|a| a.share_history)
         || home == store.data.main_home;
     check_overrides(args, shared)?;
     let enabling = selected
         .as_ref()
-        .is_some_and(|a| shared && !a.share_history && home != store.data.main_home);
-    let lease = store.lease(&home, enabling)?;
+        .is_some_and(|a| share_requested && !a.share_history);
+    let lease = store.lease(
+        &home,
+        enabling && selected.as_ref().is_some_and(|a| a.home == home),
+    )?;
     let snapshot_lease = selected
         .as_ref()
         .filter(|a| a.home != home)
-        .map(|a| store.lease(&a.home, false))
+        .map(|a| store.lease(&a.home, enabling))
         .transpose()?;
-    if let Some(account) = selected.as_mut() {
+    if let Some(account) = &selected {
         if account.identity.is_none() {
             bail!(
                 "account setup is incomplete; run xswap login {}",
@@ -99,26 +134,57 @@ pub fn run(
             sharing::config(&store.data.main_home, &home)?;
             config_assets::share(&store.data.main_home, &home, args)?;
         }
-        if shared {
-            sharing::history(&store.data.main_home, &home)?;
-            if !account.share_history && home != store.data.main_home {
-                account.share_history = true;
-                store.replace(account.clone())?;
-            }
+        if !shared {
+            sharing::check_private_history(&store.data.main_home, &home)?;
         }
     }
     let mut cmd = command(&store.codex_bin(cli), &home, selected.is_some())?;
     if shared && home != store.data.main_home {
         let sqlite = sharing::sqlite_home(&store.data.main_home)?;
-        let value = toml::Value::String(sqlite.to_string_lossy().into_owned()).to_string();
+        let path = sqlite
+            .to_str()
+            .ok_or_else(|| anyhow::anyhow!("shared SQLite directory is not UTF-8"))?;
+        let value = toml::Value::String(path.to_owned()).to_string();
         cmd.args(["-c", &format!("sqlite_home={value}")]);
         cmd.env("CODEX_SQLITE_HOME", sqlite);
     }
+    if let Some(account) = &selected {
+        if enabling {
+            crate::account_state::enable_history(&mut store, account.number)?;
+        } else if shared && home != store.data.main_home {
+            sharing::history(&store.data.main_home, &home)?;
+        }
+    }
+    #[cfg(target_os = "linux")]
+    let supervise = mode == Mode::Restartable
+        || (mode == Mode::Launcher && shared && crate::restart::validate_launch(args).is_ok());
+    #[cfg(unix)]
+    let isolated_tui =
+        mode == Mode::Launcher || (selected.is_some() && home != store.data.main_home && local_tui);
+    #[cfg(not(unix))]
+    let isolated_tui = false;
+    if (mode == Mode::Restartable || isolated_tui)
+        && !args
+            .iter()
+            .take_while(|arg| *arg != "--")
+            .any(|arg| arg == "--no-daemon")
+    {
+        cmd.arg("--no-daemon");
+    }
     cmd.args(args);
     if enabling {
+        let exclusive = snapshot_lease.as_ref().unwrap_or(&lease);
         #[cfg(windows)]
-        FileExt::unlock(&lease)?;
-        FileExt::lock_shared(&lease)?;
+        FileExt::unlock(exclusive)?;
+        FileExt::lock_shared(exclusive)?;
+    }
+    #[cfg(target_os = "linux")]
+    let resumed_pane = matches!(cli.command, crate::cli::Action::ResumeSwitched { .. });
+    #[cfg(target_os = "linux")]
+    if supervise || resumed_pane {
+        let root = store.root.clone();
+        drop(store);
+        return crate::restart::supervise(cmd, &root, lease, snapshot_lease, resumed_pane);
     }
     crate::platform::keep_lease_across_exec(&lease)?;
     if let Some(snapshot) = &snapshot_lease {

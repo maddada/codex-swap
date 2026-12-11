@@ -457,9 +457,16 @@ fn unknown_saved_owner_cannot_export_or_request_usage_from_a_mutable_home() -> R
     assert!(
         crate::backup::export(&fixture.cli, &export, Some("1"), &Output { json: false }).is_err()
     );
-    let error = crate::usage::show(&fixture.cli, Some("1"), false, &Output { json: false })
-        .err()
-        .unwrap();
+    let error = crate::usage::show(
+        &fixture.cli,
+        Some("1"),
+        false,
+        &Output { json: false },
+        false,
+        false,
+    )
+    .err()
+    .unwrap();
     assert!(error.to_string().contains("usage unavailable"));
     assert!(!export.exists());
     assert_eq!(

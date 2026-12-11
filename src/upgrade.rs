@@ -177,6 +177,7 @@ pub fn run() -> Result<()> {
             .arg(script)
             .arg("-InstallDir")
             .arg(install_dir)
+            .arg("-NoPathUpdate")
             .status()
             .context("could not start the Windows xswap installer")?
     };

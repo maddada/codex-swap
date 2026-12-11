@@ -7,20 +7,30 @@ use crate::{
 };
 use anyhow::{Result, bail};
 use chrono::Utc;
-use serde::Serialize;
+use serde::{Deserialize, Serialize};
 use serde_json::json;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 
-#[derive(Serialize)]
+pub(crate) mod compact;
+
+#[derive(Deserialize, Serialize)]
 #[serde(rename_all = "camelCase")]
-struct AccountUsage {
-    number: Option<u32>,
-    alias: Option<String>,
-    email: Option<String>,
-    account_id: Option<String>,
-    fetched_at: String,
-    usage: Option<Usage>,
-    error: Option<String>,
+pub(crate) struct AccountUsage {
+    #[serde(deserialize_with = "Option::deserialize")]
+    pub(crate) number: Option<u32>,
+    #[serde(deserialize_with = "Option::deserialize")]
+    pub(crate) alias: Option<String>,
+    #[serde(deserialize_with = "Option::deserialize")]
+    pub(crate) email: Option<String>,
+    #[serde(deserialize_with = "Option::deserialize")]
+    pub(crate) account_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) user_id: Option<String>,
+    pub(crate) fetched_at: String,
+    #[serde(deserialize_with = "Option::deserialize")]
+    pub(crate) usage: Option<Usage>,
+    #[serde(deserialize_with = "Option::deserialize")]
+    pub(crate) error: Option<String>,
 }
 
 struct Target {
@@ -41,45 +51,45 @@ impl From<Account> for Target {
     }
 }
 
-fn reports(
-    targets: Vec<Target>,
-    mut fetch: impl FnMut(&Target) -> Result<(Identity, usage_client::Response)>,
-) -> Vec<AccountUsage> {
-    let mut reports = Vec::new();
-    for target in targets {
-        let result = match target.number {
-            Some(number) => {
-                require_registered_identity(number, &target.identity).and_then(|_| fetch(&target))
+fn report(
+    target: Target,
+    fetch: impl FnOnce(&Target) -> Result<(Identity, usage_client::Response, Option<String>)>,
+) -> AccountUsage {
+    let result = match target.number {
+        Some(number) => {
+            require_registered_identity(number, &target.identity).and_then(|_| fetch(&target))
+        }
+        None => fetch(&target),
+    };
+    let fetched = Utc::now();
+    let (identity, usage, error) = match result {
+        Ok((identity, response, warning)) => match usage_model::parse(&response, fetched) {
+            Ok(mut usage) => {
+                usage.warnings.extend(warning);
+                (Some(identity), Some(usage), None)
             }
-            None => fetch(&target),
-        };
-        let fetched = Utc::now();
-        let (identity, usage, error) = match result {
-            Ok((identity, response)) => match usage_model::parse(&response, fetched) {
-                Ok(usage) => (Some(identity), Some(usage), None),
-                Err(error) => (Some(identity), None, Some(format!("{error:#}"))),
-            },
-            Err(error) => (
-                target
-                    .identity
-                    .clone()
-                    .filter(|identity| identity.has_owner()),
-                None,
-                Some(format!("{error:#}")),
-            ),
-        };
-        let labels = identity.as_ref().or(target.identity.as_ref());
-        reports.push(AccountUsage {
-            number: target.number,
-            alias: target.alias,
-            email: labels.and_then(|identity| identity.email.clone()),
-            account_id: identity.map(|identity| identity.account_id),
-            fetched_at: usage_model::timestamp(fetched),
-            usage,
-            error,
-        });
+            Err(error) => (Some(identity), None, Some(format!("{error:#}"))),
+        },
+        Err(error) => (
+            target
+                .identity
+                .clone()
+                .filter(|identity| identity.has_owner()),
+            None,
+            Some(format!("{error:#}")),
+        ),
+    };
+    let labels = identity.as_ref().or(target.identity.as_ref());
+    AccountUsage {
+        number: target.number,
+        alias: target.alias,
+        email: labels.and_then(|identity| identity.email.clone()),
+        user_id: identity.as_ref().and_then(|i| i.user_id.clone()),
+        account_id: identity.map(|identity| identity.account_id),
+        fetched_at: usage_model::timestamp(fetched),
+        usage,
+        error,
     }
-    reports
 }
 
 fn duration(seconds: i64) -> String {
@@ -116,32 +126,39 @@ fn human(report: &AccountUsage) {
     if let Some(plan) = &usage.plan {
         println!("  Plan: {}", plan.escape_default());
     }
+    if let Some(count) = usage.reset_credits_available {
+        println!("  Reset credits: {count}");
+    }
     if usage.allowed == Some(false) || usage.limit_reached == Some(true) {
         println!("  Account quota is currently limited.");
     }
-    if usage.windows.is_empty() {
+    for window in &usage.unmeasured_windows {
+        println!("  {}", compact::window_summary(window, None));
+    }
+    if usage.windows.is_empty() && usage.unmeasured_windows.is_empty() {
         println!("  No quota windows reported by Codex.");
     }
     for window in &usage.windows {
         let period = window
+            .timing
             .window_seconds
             .map(duration)
             .unwrap_or_else(|| "duration unknown".into());
         println!(
             "  {} {} ({period}): {:.1}% used, {:.1}% left",
-            window.scope.escape_default(),
-            window.kind,
+            window.timing.scope.escape_default(),
+            window.timing.kind,
             window.used_percent,
             window.remaining_percent
         );
-        match (&window.resets_at, window.reset_after_seconds) {
+        match (&window.timing.resets_at, window.timing.reset_after_seconds) {
             (Some(reset), Some(seconds)) => {
                 println!("    Resets {reset} (in {})", duration(seconds))
             }
             _ => println!("    Reset time not reported"),
         }
         if let Some(pacing) = &window.pacing {
-            let status = match pacing.status {
+            let status = match pacing.status.as_str() {
                 "ahead" => "ahead (at least 10% projected spare)",
                 "on_track" => "on track (less than 10% projected spare)",
                 _ => "behind (quota exhausted before reset)",
@@ -176,7 +193,14 @@ fn human(report: &AccountUsage) {
 
 /// CDXC:AgentProviders 2026-09-06 DECISION:
 /// User: implement standalone Codex usage percentages, quota windows, reset times and pacing using OpenUsage's Codex integration as the reference.
-pub fn show(cli: &Cli, identifier: Option<&str>, all: bool, output: &Output) -> Result<()> {
+pub fn show(
+    cli: &Cli,
+    identifier: Option<&str>,
+    all: bool,
+    output: &Output,
+    compact: bool,
+    credit_expiry: bool,
+) -> Result<()> {
     let store = Store::open(cli)?;
     let live = store.observe_live_account();
     let targets: Vec<Target> = if all {
@@ -199,24 +223,55 @@ pub fn show(cli: &Cli, identifier: Option<&str>, all: bool, output: &Output) -> 
     };
     let leases: Vec<_> = targets
         .iter()
-        .map(|target| store.lease(&target.home, false))
-        .collect::<Result<_>>()?;
+        .map(|target| store.usage_lease(&target.home))
+        .collect();
     drop(store);
     let client = usage_client::client()?;
-    let reports = reports(targets, |target| {
-        usage_client::fetch(&client, &target.home, &target.identity)
-    });
-    drop(leases);
+    let reports: Vec<_> = targets
+        .into_iter()
+        .zip(leases)
+        .map(|(target, lease)| {
+            report(target, |target| {
+                let _lease = lease?;
+                if credit_expiry {
+                    crate::reset_client::fetch_usage_with_credit_details(
+                        &client,
+                        &target.home,
+                        &target.identity,
+                    )
+                } else {
+                    usage_client::fetch(&client, &target.home, &target.identity)
+                        .map(|(identity, response)| (identity, response, None))
+                }
+            })
+        })
+        .collect();
+    print_reports(reports, output.json, compact, false)
+}
+
+pub fn show_snapshot(path: &Path) -> Result<()> {
+    let reports = compact::read_snapshot(path)?;
+    print_reports(reports, false, true, true)
+}
+
+fn print_reports(
+    reports: Vec<AccountUsage>,
+    json_output: bool,
+    compact: bool,
+    snapshot: bool,
+) -> Result<()> {
     let failures = reports
         .iter()
         .filter(|report| report.error.is_some())
         .count();
-    if output.json {
+    if json_output {
         serde_json::to_writer_pretty(
             std::io::stdout().lock(),
             &json!({"schemaVersion": 1, "accounts": reports}),
         )?;
         println!();
+    } else if compact {
+        compact::print(&reports, snapshot);
     } else if reports.is_empty() {
         println!("No saved accounts. Use xswap add or xswap add --login.");
     } else {
@@ -276,7 +331,7 @@ mod tests {
             identity: None,
         });
         let mut fetched = Vec::new();
-        let reports = reports(targets, |target| {
+        let reports: Vec<_> = targets.into_iter().map(|target| report(target, |target| {
             fetched.push(target.number);
             Ok((
                 identity.clone(),
@@ -284,8 +339,9 @@ mod tests {
                     body: json!({"rate_limit": {"allowed": true, "primary_window": {"used_percent": 12.0, "limit_window_seconds": 18000}}}),
                     headers: Default::default(),
                 },
+                None,
             ))
-        });
+        })).collect();
         assert_eq!(fetched, vec![Some(1), None]);
         assert_eq!(reports.len(), 5);
         assert!(reports[0].error.is_none());
@@ -344,6 +400,7 @@ mod additional_limit_json_regressions {
             alias: None,
             email: None,
             account_id: None,
+            user_id: None,
             fetched_at: usage_model::timestamp(now),
             usage: Some(usage),
             error: None,
@@ -379,6 +436,7 @@ mod credit_header_output_regressions {
                 alias: Some("offline fixture".into()),
                 email: None,
                 account_id: None,
+                user_id: None,
                 fetched_at: usage_model::timestamp(fetched),
                 usage: Some(
                     usage_model::parse(

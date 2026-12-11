@@ -7,6 +7,7 @@ permissions:
 jobs:
   build:
     strategy:
+      fail-fast: false
       matrix:
         os: [ubuntu-latest, macos-latest, windows-2025, windows-11-arm]
     runs-on: ${{ matrix.os }}
@@ -18,10 +19,24 @@ jobs:
       - run: cargo fmt --check
       - run: cargo test --locked
       - run: cargo clippy --locked --all-targets -- -D warnings
-      - run: cargo test --locked
       - run: cargo build --release --locked
       - run: target/release/xswap --version
       - run: target/release/xswap --help
+      - name: Check interactive launch and offline account workflows
+        if: runner.os != 'Windows'
+        timeout-minutes: 8
+        run: |
+          python3 scripts/test_picker.py target/release/xswap --verbose
+          python3 scripts/demo_workflows.py target/release/xswap
+      - name: Exercise account restarts in a private Linux process namespace
+        if: runner.os == 'Linux'
+        run: |
+          if ! command -v tmux >/dev/null; then sudo apt-get update && sudo apt-get install -y tmux; fi
+          if unshare --user --map-root-user --pid --fork --mount-proc true; then
+            python3 scripts/test_restart_sessions.py target/release/xswap
+          else
+            sudo python3 -B scripts/test_restart_sessions.py target/release/xswap
+          fi
       - name: Check release archives and formula
         if: runner.os == 'Linux'
         run: python3 scripts/test_homebrew.py
@@ -30,6 +45,7 @@ jobs:
         run: |
           sh -n scripts/install.sh
           shellcheck -s sh scripts/install.sh
+          python3 scripts/test_install_posix.py
       - name: Validate PowerShell installer syntax
         if: runner.os == 'Windows'
         shell: pwsh

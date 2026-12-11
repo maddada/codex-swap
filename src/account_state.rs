@@ -12,8 +12,10 @@ use std::path::{Path, PathBuf};
 mod tests;
 
 struct Transaction {
-    previous: Vec<(PathBuf, Option<Value>)>,
+    previous: Vec<(PathBuf, Option<Vec<u8>>)>,
     directories: Vec<tempfile::TempDir>,
+    history: sharing::HistoryLinks,
+    reset_locks: Vec<crate::reset::OwnerLock>,
 }
 
 impl Transaction {
@@ -21,23 +23,53 @@ impl Transaction {
         Self {
             previous: Vec::new(),
             directories: Vec::new(),
+            history: sharing::HistoryLinks::default(),
+            reset_locks: Vec::new(),
         }
     }
 
     fn write(&mut self, path: &Path, value: &impl serde::Serialize) -> Result<()> {
         if !self.previous.iter().any(|(saved, _)| saved == path) {
-            let old = fsutil::optional_bytes(path)?
-                .map(|bytes| serde_json::from_slice(&bytes))
-                .transpose()
-                .context("invalid existing account data; refusing replacement")?;
+            let old = fsutil::optional_bytes(path)?;
             self.previous.push((path.to_owned(), old));
         }
         fsutil::atomic_json(path, value)
     }
 
-    fn restore(path: &Path, previous: Option<Value>) -> Result<()> {
+    /// Retain a verified registration's settings when xswap updates its home
+    /// or refreshes its owner labels. Both files share this transaction.
+    fn replace_account(
+        &mut self,
+        store: &mut Store,
+        old_number: u32,
+        account: Account,
+    ) -> Result<()> {
+        let index = store
+            .data
+            .accounts
+            .iter()
+            .position(|a| a.number == old_number)
+            .context("account was removed")?;
+        if let Some(migration) =
+            crate::reset::migrated_journal(store, &store.data.accounts[index], &account)?
+        {
+            self.reset_locks.extend(migration.locks);
+            if let Some((path, record)) = migration.copy {
+                self.write(&path, &record)?;
+            }
+        }
+        if let Some((path, policies)) =
+            crate::reset::migrated_policies(store, &store.data.accounts[index], &account)?
+        {
+            self.write(&path, &policies)?;
+        }
+        store.data.accounts[index] = account;
+        Ok(())
+    }
+
+    fn restore(path: &Path, previous: Option<Vec<u8>>) -> Result<()> {
         match previous {
-            Some(value) => fsutil::atomic_json(path, &value),
+            Some(bytes) => fsutil::atomic_bytes(path, &bytes),
             None => {
                 #[cfg(test)]
                 fsutil::test_faults::check(path, fsutil::test_faults::Point::RollbackRemove)?;
@@ -89,6 +121,9 @@ impl Transaction {
                         failures.push(format!("{}: {restore:#}", path.display()));
                     }
                 }
+                if let Err(e) = self.history.rollback() {
+                    failures.push(format!("{e:#}"));
+                }
                 if failures.is_empty() {
                     Err(error)
                 } else {
@@ -108,6 +143,25 @@ impl Transaction {
             }
         }
     }
+}
+
+/// Persist the account's explicit opt-in together with its saved-home links.
+pub(crate) fn enable_history(store: &mut Store, number: u32) -> Result<()> {
+    let mut transaction = Transaction::new();
+    let result = (|| {
+        let account = store
+            .data
+            .accounts
+            .iter_mut()
+            .find(|a| a.number == number)
+            .context("account was removed")?;
+        transaction
+            .history
+            .apply(&store.data.main_home, &account.home)?;
+        account.share_history = true;
+        transaction.write(&store.root.join("accounts.json"), &store.data)
+    })();
+    transaction.finish(result)
 }
 
 /// Keep staged credentials owned until the registry commit or its rollback is resolved.
@@ -209,13 +263,7 @@ pub(crate) fn commit_login(
             transaction.write(path, document)?;
         }
         account.identity = Some(identity);
-        let entry = store
-            .data
-            .accounts
-            .iter_mut()
-            .find(|a| a.number == account.number)
-            .context("account was removed")?;
-        *entry = account;
+        transaction.replace_account(&mut store, account.number, account)?;
         transaction.write(&store.root.join("accounts.json"), &store.data)
     })();
     transaction.finish(result)
@@ -275,6 +323,7 @@ fn migrate_original(store: &mut Store, transaction: &mut Transaction) -> Result<
         return Ok(());
     };
     let home = profile(store, transaction, original.account.number, true)?;
+    let verified = original.credentials.is_some();
     if let Some(document) = original.credentials {
         transaction.write(&home.join("auth.json"), &document)?;
     }
@@ -288,12 +337,16 @@ fn migrate_original(store: &mut Store, transaction: &mut Transaction) -> Result<
     original.account.managed = true;
     original.account.share_history = true;
     let number = original.account.number;
-    *store
-        .data
-        .accounts
-        .iter_mut()
-        .find(|a| a.number == number)
-        .unwrap() = original.account;
+    if verified {
+        transaction.replace_account(store, number, original.account)?;
+    } else {
+        *store
+            .data
+            .accounts
+            .iter_mut()
+            .find(|a| a.number == number)
+            .unwrap() = original.account;
+    }
     store.data.original_account.get_or_insert(number);
     Ok(())
 }
@@ -356,15 +409,12 @@ fn capture(
         account.number = number;
         account.identity = Some(identity);
         if shared && !account.share_history {
-            sharing::history(&store.data.main_home, &account.home)?;
+            transaction
+                .history
+                .apply(&store.data.main_home, &account.home)?;
             account.share_history = true;
         }
-        *store
-            .data
-            .accounts
-            .iter_mut()
-            .find(|a| a.number == old_number)
-            .unwrap() = account.clone();
+        transaction.replace_account(store, old_number, account.clone())?;
         remap(store, old_number, number);
         account
     } else {
@@ -449,7 +499,72 @@ pub fn snapshot(
 }
 
 pub fn select_global(cli: &Cli, identifier: Option<&str>) -> Result<()> {
+    if let Some(message) = select_global_in_store(cli, Store::open(cli)?, identifier, None)? {
+        eprintln!("{message}");
+    }
+    Ok(())
+}
+
+/// A launch default selects a home for the next client. Existing clients can
+/// continue refreshing their own credentials while the registry is updated.
+pub(crate) fn set_launch_default(store: &mut Store, selected: &Account) -> Result<String> {
+    Store::require_enabled(selected)?;
+    let effective = store.effective_account(selected, store.observe_live_account().as_ref());
+    auth::verify(&effective.home, &selected.identity)?;
+    store.data.default = Some(selected.number);
+    store.save()?;
+    Ok(format!(
+        "New launches default to slot {}. Existing sessions keep their login.",
+        selected.number
+    ))
+}
+
+#[cfg(target_os = "linux")]
+fn choose_after_blocked(
+    cli: &Cli,
+    store: Store,
+    selected: &Account,
+    prompt: crate::dashboard::RestartPrompt,
+    blocked: &crate::restart::BlockedSessions,
+) -> Result<String> {
+    let root = store.root.clone();
+    let main = store.data.main_home.clone();
+    let previous_default = store.data.default;
+    drop(store);
+    let details = blocked.0.join("\n");
+    if !crate::dashboard::show_blocked(prompt, &blocked.0, selected)? {
+        return Ok(format!(
+            "Switch cancelled. All sessions are still running.\n{details}"
+        ));
+    }
     let mut store = Store::open(cli)?;
+    anyhow::ensure!(
+        store.root == root
+            && store.data.main_home == main
+            && store.data.default == previous_default
+            && store.resolve(&selected.number.to_string())? == *selected,
+        "account selection changed; select the account and confirm again"
+    );
+    let message = set_launch_default(&mut store, selected)?;
+    Ok(format!("{message}\nManual attention:\n{details}"))
+}
+
+pub fn select_global_in_store(
+    cli: &Cli,
+    mut store: Store,
+    identifier: Option<&str>,
+    prompt: Option<crate::dashboard::RestartPrompt>,
+) -> Result<Option<String>> {
+    let restart_requested = matches!(
+        cli.command,
+        crate::cli::Action::Switch {
+            restart_sessions: true,
+            ..
+        }
+    );
+    if restart_requested && !cfg!(target_os = "linux") {
+        bail!("automatic restart requires Linux and tmux");
+    }
     launch::validate_file_store(&store.data.main_home)?;
     let live = store.live_account()?;
     let selected = match identifier {
@@ -489,12 +604,15 @@ pub fn select_global(cli: &Cli, identifier: Option<&str>) -> Result<()> {
     } else {
         Some(selected.number)
     };
-    if live
+    let same_login = live
         .as_ref()
-        .is_some_and(|account| account.number == selected.number)
-    {
+        .is_some_and(|account| account.number == selected.number);
+    // A different saved home can have live sessions even when the main login
+    // already matches the destination. An explicit handoff must inspect them.
+    if same_login && !restart_requested && prompt.is_none() {
         store.data.default = default;
-        return store.save();
+        store.save()?;
+        return Ok(None);
     }
     if selected.identity.is_none() {
         bail!(
@@ -502,7 +620,56 @@ pub fn select_global(cli: &Cli, identifier: Option<&str>) -> Result<()> {
             selected.number
         );
     }
-    crate::platform::ensure_codex_stopped(&store.codex_bin(cli), cli.stop_policy())?;
+    // Every global-switch entry point uses the same process policy. Validate the
+    // destination before any prompt/lease can stop Codex, and again at commit.
+    if !same_login {
+        auth::verify(&selected.home, &selected.identity)?;
+    }
+    // A scope selection in the dashboard never authorizes a close-only action.
+    let stop = if prompt.is_some() {
+        crate::cli::StopCodex::Never
+    } else {
+        cli.stop_policy()
+    };
+    #[cfg(target_os = "linux")]
+    let stop = if prompt.is_some() || restart_requested || crate::restart::should_offer(cli) {
+        match crate::restart::Plan::inspect(cli, &store) {
+            Ok(Some(plan)) => return plan.switch(cli, store, selected, default, prompt).map(Some),
+            Err(error) => {
+                if let (Some(prompt), Some(blocked)) = (
+                    prompt,
+                    error.downcast_ref::<crate::restart::BlockedSessions>(),
+                ) {
+                    return choose_after_blocked(cli, store, &selected, prompt, blocked).map(Some);
+                }
+                return Err(error);
+            }
+            // The verified set was empty. Never stop a newly arrived process.
+            Ok(None) => crate::cli::StopCodex::Never,
+        }
+    } else {
+        stop
+    };
+    if same_login {
+        store.data.default = default;
+        store.save()?;
+    } else {
+        if stop == crate::cli::StopCodex::Never {
+            store.refuse_lease_stops();
+        }
+        install_global(cli, store, &selected, default, stop)?;
+    }
+    Ok(None)
+}
+
+pub(crate) fn install_global(
+    cli: &Cli,
+    mut store: Store,
+    selected: &Account,
+    default: Option<u32>,
+    stop: crate::cli::StopCodex,
+) -> Result<()> {
+    crate::platform::ensure_codex_stopped(&store.codex_bin(cli), stop)?;
     let mut homes: std::collections::BTreeSet<_> =
         store.data.accounts.iter().map(|a| a.home.clone()).collect();
     homes.insert(store.data.main_home.clone());
@@ -518,20 +685,15 @@ pub fn select_global(cli: &Cli, identifier: Option<&str>) -> Result<()> {
             let main = store.data.main_home.clone();
             capture(&mut store, &mut transaction, &main, None, None, false)?;
         }
-        let selected = store.resolve(&selected.number.to_string())?;
+        let mut selected = store.resolve(&selected.number.to_string())?;
         let (document, identity) = auth::verified_credentials(&selected.home, &selected.identity)?;
-        crate::platform::ensure_codex_stopped(&store.codex_bin(cli), cli.stop_policy())?;
+        crate::platform::ensure_codex_stopped(&store.codex_bin(cli), stop)?;
         if fsutil::optional_bytes(&store.data.main_home.join("auth.json"))? != original_live {
             bail!("the current Codex login changed during switching; stop Codex and retry");
         }
         transaction.write(&store.data.main_home.join("auth.json"), &document)?;
-        store
-            .data
-            .accounts
-            .iter_mut()
-            .find(|account| account.number == selected.number)
-            .context("account was removed")?
-            .identity = Some(identity);
+        selected.identity = Some(identity);
+        transaction.replace_account(&mut store, selected.number, selected)?;
         store.data.default = default;
         store.data.accounts.sort_by_key(|a| a.number);
         transaction.write(&store.root.join("accounts.json"), &store.data)
@@ -637,6 +799,50 @@ mod alias_tests {
                 .user_id
                 .is_none()
         );
+    }
+
+    #[test]
+    fn legacy_migration_commits_or_rolls_back_reset_consent_and_pending_request() {
+        for fail in [false, true] {
+            let (_dir, mut store, _) = legacy_fixture(false);
+            let old = &store.data.accounts[0];
+            let old_key = auth::owner_key(old.identity.as_ref().unwrap()).unwrap();
+            let new_key = auth::owner_key(&auth::require(&old.home).unwrap()).unwrap();
+            assert_ne!(old_key, new_key);
+            let policies = store.root.join("reset-policies.json");
+            let policy = json!({"mode":"auto", "low":true, "expiring":false, "threshold":0});
+            let previous = json!({&old_key: {"home": old.home, "policy": policy}});
+            fsutil::atomic_json(&policies, &previous).unwrap();
+            let reset = store.root.join("reset");
+            fsutil::private_dir(&reset).unwrap();
+            let journal = json!({"pending":{"credit_id":"fixture-credit", "request":"original-request",
+                "expires_at":null,"depleted":[]}, "lastCredit":null, "depleted":[]});
+            fsutil::atomic_json(&reset.join(format!("{old_key}.json")), &journal).unwrap();
+
+            let mut transaction = Transaction::new();
+            migrate_original(&mut store, &mut transaction).unwrap();
+            let path = store.root.join("accounts.json");
+            let _fault = fail.then(|| {
+                fsutil::test_faults::inject(&path, &[fsutil::test_faults::Point::BeforeCommit])
+            });
+            let commit = transaction.write(&path, &store.data);
+            assert_eq!(transaction.finish(commit).is_err(), fail);
+            let saved: Value = serde_json::from_slice(&std::fs::read(policies).unwrap()).unwrap();
+            let recovered = reset.join(format!("{new_key}.json"));
+            if fail {
+                assert_eq!(saved, previous);
+                assert!(!recovered.exists());
+            } else {
+                assert_eq!(
+                    saved,
+                    json!({&new_key: {"home": store.data.accounts[0].home, "policy": policy}})
+                );
+                assert_eq!(
+                    serde_json::from_slice::<Value>(&std::fs::read(recovered).unwrap()).unwrap(),
+                    journal
+                );
+            }
+        }
     }
 
     #[test]

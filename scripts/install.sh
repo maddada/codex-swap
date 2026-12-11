@@ -38,11 +38,11 @@ else
 fi
 
 if have sha256sum; then
-    sha256() { sha256sum "$1" | awk '{print $1}'; }
+    sha256() { sha256sum <"$1" | awk '{print $1}'; }
 elif have shasum; then
-    sha256() { shasum -a 256 "$1" | awk '{print $1}'; }
+    sha256() { shasum -a 256 <"$1" | awk '{print $1}'; }
 elif have openssl; then
-    sha256() { openssl dgst -sha256 "$1" | awk '{print $NF}'; }
+    sha256() { openssl dgst -sha256 <"$1" | awk '{print $NF}'; }
 else
     fail "sha256sum, shasum or openssl is required to verify the download."
 fi
@@ -96,9 +96,37 @@ case "$data_home" in
 *) data_home="$HOME/.local/share" ;;
 esac
 doc_dir="$data_home/doc/codex-swap"
+receipt="$install_dir/$RECEIPT_NAME"
+
+json_string() {
+    # The receipt is UTF-8. ASCII paths require just the standard text utilities.
+    if [ -n "$(printf '%s' "$1" | LC_ALL=C tr -d '\001-\177')" ]; then
+        have iconv || fail "iconv is required to validate non-ASCII installation paths."
+        printf '%s' "$1" | iconv -f UTF-8 -t UTF-8 >/dev/null ||
+            fail "installation and documentation paths must be valid UTF-8."
+    fi
+    printf '%s\n' "$1" | LC_ALL=C awk '
+        BEGIN { for (i = 1; i < 32; i++) esc[sprintf("%c", i)] = sprintf("\\u%04x", i) }
+        NR > 1 { printf "\\n" }
+        { for (i = 1; i <= length($0); i++) {
+            c = substr($0, i, 1)
+            if (c == "\"" || c == "\\") printf "\\%s", c
+            else if (c in esc) printf "%s", esc[c]
+            else printf "%s", c
+        } }'
+}
+
+install_json=$(json_string "$install_dir") || exit 1
+doc_json=$(json_string "$doc_dir") || exit 1
+for dest in "$install_dir/xswap" "$receipt" "$doc_dir/LICENSE" "$doc_dir/THIRD_PARTY_NOTICES.md"; do
+    if { [ -e "$dest" ] || [ -L "$dest" ]; } && [ ! -f "$dest" ]; then
+        fail "expected a regular file at $dest."
+    fi
+done
 
 tmp=$(mktemp -d 2>/dev/null || mktemp -d -t codex-swap) || fail "could not create a temporary directory."
-trap 'rm -rf "$tmp"' EXIT
+stage_dir=
+trap 'rm -rf "$tmp"; if [ -n "$stage_dir" ]; then rm -rf "$stage_dir"; fi' EXIT
 trap 'exit 1' HUP INT TERM
 
 # The checksum list names every archive with its version, so reading it from the latest release tells
@@ -149,7 +177,8 @@ cp "$tmp/extract/LICENSE" "$tmp/extract/THIRD_PARTY_NOTICES.md" "$doc_dir/" ||
     fail "could not write the license documents to $doc_dir."
 
 # Stage beside the destination so the final rename is atomic; a running old xswap keeps its inode.
-staged="$install_dir/.xswap.$$.new"
+stage_dir=$(mktemp -d "$install_dir/.xswap.XXXXXXXX") || fail "could not stage files in $install_dir."
+staged="$stage_dir/xswap"
 cp "$tmp/extract/xswap" "$staged" || fail "could not write to $install_dir."
 chmod 755 "$staged"
 mv -f "$staged" "$install_dir/xswap" || {
@@ -157,14 +186,12 @@ mv -f "$staged" "$install_dir/xswap" || {
     fail "could not replace $install_dir/xswap."
 }
 
-json_string() {
-    printf '%s' "$1" | sed -e 's/\\/\\\\/g' -e 's/"/\\"/g'
-}
-receipt="$install_dir/$RECEIPT_NAME"
-cat >"$receipt.$$.new" <<EOF
-{"schemaVersion":1,"method":"script","installer":"https://github.com/$REPOSITORY/releases/latest/download/install.sh","installDir":"$(json_string "$install_dir")","docDir":"$(json_string "$doc_dir")","version":"$version","target":"$target","sha256":"$binary_sha256"}
+[ -f "$install_dir/xswap" ] && [ -x "$install_dir/xswap" ] && [ "$(sha256 "$install_dir/xswap")" = "$binary_sha256" ] ||
+    fail "the executable was not installed at $install_dir/xswap."
+cat >"$stage_dir/receipt" <<EOF
+{"schemaVersion":1,"method":"script","installer":"https://github.com/$REPOSITORY/releases/latest/download/install.sh","installDir":"$install_json","docDir":"$doc_json","version":"$version","target":"$target","sha256":"$binary_sha256"}
 EOF
-mv -f "$receipt.$$.new" "$receipt" || fail "could not write $receipt."
+mv -f "$stage_dir/receipt" "$receipt" && [ -f "$receipt" ] || fail "could not write $receipt."
 
 printf 'Installed xswap %s to %s/xswap\n' "$version" "$install_dir"
 case ":${PATH:-}:" in

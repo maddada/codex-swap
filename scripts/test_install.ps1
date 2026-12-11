@@ -203,16 +203,35 @@ try {
         Invoke-TestInstaller $false | Out-Null
     }
 
+    # Manual backups, unmarked legacy data and transactions with unknown files survive upgrades.
+    $manualBinary = Join-Path $installDirectory 'xswap.manual.previous.exe'
+    [IO.File]::WriteAllText($manualBinary, 'manual copy')
+    foreach ($manualName in @('xswap.manual.previous', ('xswap.' + [Guid]::NewGuid().ToString('N') + '.previous'))) {
+        $manual = Join-Path $installDirectory $manualName
+        [IO.Directory]::CreateDirectory($manual) | Out-Null
+        [IO.File]::WriteAllText((Join-Path $manual 'xswap.exe'), 'manual copy')
+        Invoke-TestInstaller $false | Out-Null
+        Assert-Condition ([IO.File]::ReadAllText((Join-Path $manual 'xswap.exe')) -eq 'manual copy') 'Cleanup changed a manual backup.'
+    }
+    [IO.File]::WriteAllText((Join-Path $manual 'XSWAP_RETIRED_INSTALL'), $manualName)
+    [IO.File]::WriteAllText((Join-Path $manual 'extra.txt'), 'retained')
+    Invoke-TestInstaller $false | Out-Null
+    Assert-Condition ([IO.File]::ReadAllText((Join-Path $manual 'extra.txt')) -eq 'retained') 'Cleanup removed unknown files.'
+    Assert-Condition ([IO.File]::ReadAllText((Join-Path $manual 'xswap.exe')) -eq 'manual copy') 'Cleanup partially removed a mixed directory.'
+    Assert-Condition ([IO.File]::ReadAllText($manualBinary) -eq 'manual copy') 'Cleanup removed a manual executable.'
+
     # A locked retired executable must keep its own documents until later cleanup.
-    $oldDirectory = Join-Path $installDirectory 'xswap.retired.previous'
+    $retiredName = 'xswap.' + [Guid]::NewGuid().ToString('N') + '.previous'
+    $oldDirectory = Join-Path $installDirectory $retiredName
     [IO.Directory]::CreateDirectory($oldDirectory) | Out-Null
+    [IO.File]::WriteAllText((Join-Path $oldDirectory 'XSWAP_RETIRED_INSTALL'), $retiredName)
     foreach ($name in @('xswap.exe', 'LICENSE', 'THIRD_PARTY_NOTICES.md')) {
         [IO.File]::Copy((Join-Path $installDirectory $name), (Join-Path $oldDirectory $name))
     }
     $lockedBinary = [IO.File]::Open((Join-Path $oldDirectory 'xswap.exe'), [IO.FileMode]::Open, [IO.FileAccess]::Read, [IO.FileShare]::None)
     try {
         Invoke-TestInstaller $false | Out-Null
-        Assert-Condition (@(Get-ChildItem -LiteralPath $oldDirectory).Count -eq 3) 'Cleanup discarded notices for a locked executable.'
+        Assert-Condition (@(Get-ChildItem -LiteralPath $oldDirectory).Count -eq 4) 'Cleanup discarded notices for a locked executable.'
     } finally { $lockedBinary.Dispose() }
     Invoke-TestInstaller $false | Out-Null
     Assert-Condition (-not (Test-Path -LiteralPath $oldDirectory)) 'Unlocked retired installation survived later cleanup.'

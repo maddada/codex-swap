@@ -729,3 +729,49 @@ fn staged_login_rechecks_retargeted_home_alias() {
         saved_before
     );
 }
+
+#[cfg(unix)]
+#[test]
+fn login_repairs_truncated_saved_credentials_after_verifying_owner() {
+    let fixture = Fixture::new();
+    let saved = fixture.saved.join("auth.json");
+    write(&saved, b"{\"tokens\":");
+    let output = fixture.run(&["login", "1"]);
+    assert!(output.status.success(), "{output:?}");
+    assert_eq!(
+        serde_json::from_slice::<Value>(&fs::read(saved).unwrap()).unwrap(),
+        credentials("synthetic-account", "synthetic-new")
+    );
+}
+
+#[cfg(unix)]
+#[test]
+fn invalid_switch_and_unconfirmed_purge_are_rejected_before_process_or_lease_checks() {
+    let fixture = Fixture::new();
+    let mut malformed = credentials("synthetic-account", "synthetic-token");
+    malformed["last_refresh"] = json!(42);
+    write(
+        &fixture.saved.join("auth.json"),
+        serde_json::to_vec(&malformed).unwrap(),
+    );
+    let _lease = lease(&fixture, &fixture.saved, true);
+    let blocked = fixture
+        .command(&["switch", "1"])
+        .env("XSWAP_STOP_CODEX", "never")
+        .output()
+        .unwrap();
+    assert_failure(&blocked, "last_refresh");
+
+    let purge = fixture
+        .command(&["purge"])
+        .stdin(std::process::Stdio::null())
+        .env("XSWAP_STOP_CODEX", "never")
+        .output()
+        .unwrap();
+    assert_failure(&purge, "requires interactive confirmation");
+    assert_eq!(
+        serde_json::from_slice::<Value>(&fs::read(fixture.saved.join("auth.json")).unwrap())
+            .unwrap(),
+        malformed
+    );
+}
