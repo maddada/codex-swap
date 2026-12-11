@@ -9,7 +9,7 @@ use std::{ffi::OsString, path::PathBuf};
     name = "xswap",
     version,
     about = "Run Codex with separate accounts and shared conversations",
-    after_help = "Run xswap with no arguments in a terminal to open the interactive dashboard."
+    after_help = "Run xswap tui in a terminal to open the interactive dashboard."
 )]
 pub struct Cli {
     /// Account registry directory (never put this inside a source repository).

@@ -632,6 +632,8 @@ pub fn select_global_in_store(
         cli.stop_policy()
     };
     #[cfg(target_os = "linux")]
+    let offered_only = prompt.is_none() && !restart_requested;
+    #[cfg(target_os = "linux")]
     let stop = if prompt.is_some() || restart_requested || crate::restart::should_offer(cli) {
         match crate::restart::Plan::inspect(cli, &store) {
             Ok(Some(plan)) => return plan.switch(cli, store, selected, default, prompt).map(Some),
@@ -642,7 +644,16 @@ pub fn select_global_in_store(
                 ) {
                     return choose_after_blocked(cli, store, &selected, prompt, blocked).map(Some);
                 }
-                return Err(error);
+                // A plain interactive switch only offers a restart. When some sessions cannot be
+                // resumed it keeps the ordinary "End these Codex processes and continue? [y/N]".
+                if !(offered_only
+                    && error
+                        .downcast_ref::<crate::restart::BlockedSessions>()
+                        .is_some())
+                {
+                    return Err(error);
+                }
+                stop
             }
             // The verified set was empty. Never stop a newly arrived process.
             Ok(None) => crate::cli::StopCodex::Never,
