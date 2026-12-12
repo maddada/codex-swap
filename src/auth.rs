@@ -127,6 +127,18 @@ fn document(home: &Path) -> Result<Option<Value>> {
     Ok(Some(value))
 }
 
+/// When this home's login was last refreshed, with the identity it belongs to; `None` when the
+/// home has no readable login or no `last_refresh`.
+pub fn refreshed_login(home: &Path) -> Option<(chrono::DateTime<chrono::Utc>, Identity)> {
+    let (value, identity) = optional_credentials(home).ok()??;
+    let refreshed = value
+        .get("last_refresh")?
+        .as_str()?
+        .parse::<chrono::DateTime<chrono::Utc>>()
+        .ok()?;
+    Some((refreshed, identity))
+}
+
 pub fn credentials(home: &Path) -> Result<(Value, Identity)> {
     optional_credentials(home)?
         .context("no file-based ChatGPT login here; sign in with Codex first")

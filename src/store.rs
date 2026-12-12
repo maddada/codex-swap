@@ -343,14 +343,31 @@ impl Store {
         }
     }
 
+    /// CDXC:AgentProviders 2026-12-12 WHY:
+    /// An account whose owner is also the main login runs in the main home, so one login is never refreshed from two copies. Adding that owner again (`xswap add --login`) saves a new login in the account's own home and leaves the main home's older copy, which the owner's new sign-in can leave spent: every run then started Codex on the spent copy and each turn failed with "refresh token was already used" while the account's own home held a working login, and signing in again from the account did not help. The copy refreshed last is the live one, so the account's own home wins when it holds a newer login of the same owner.
     pub fn effective_account(&self, account: &Account, live: Option<&Account>) -> Account {
         let mut effective = account.clone();
-        if live.is_some_and(|live| live.number == account.number) {
+        if live.is_some_and(|live| live.number == account.number)
+            && !self.own_home_is_newer(account)
+        {
             effective.home = self.data.main_home.clone();
             effective.managed = false;
             effective.share_history = true;
         }
         effective
+    }
+
+    fn own_home_is_newer(&self, account: &Account) -> bool {
+        if account.home == self.data.main_home {
+            return false;
+        }
+        let Some((own, own_identity)) = crate::auth::refreshed_login(&account.home) else {
+            return false;
+        };
+        let Some((main, main_identity)) = crate::auth::refreshed_login(&self.data.main_home) else {
+            return false;
+        };
+        own > main && own_identity.same_owner(&main_identity)
     }
 
     pub fn validate_alias(&self, alias: &Option<String>) -> Result<()> {
