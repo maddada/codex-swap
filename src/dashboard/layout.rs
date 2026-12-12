@@ -843,6 +843,8 @@ impl Frame {
             }
             return cv.out.flush();
         }
+        // Every page leaves row 0 empty; name the program so an open dashboard is never mistaken for a shell.
+        cv.text(2, 0, Ink::Strong, bg, "xswap dashboard")?;
         let cards = matches!(self.page, Page::Accounts(_) | Page::Watch);
         let has_data = matches!(self.page, Page::Menu | Page::Watch | Page::Accounts(_));
         let mut tags = String::new();

@@ -417,6 +417,8 @@ class Dashboard(Accounts):
 
     @contextmanager
     def screen(self, *args, width=100, height=25):
+        # The dashboard opens only with its own command; a bare xswap prints usage.
+        args = args or ("tui",)
         env = dict(self.env, TERM="xterm-256color")
         env.setdefault("HTTPS_PROXY", "http://127.0.0.1:9")
         with attached_terminal([BINARY, *args], env, size=(height, width)) as (child, master, slave, original):

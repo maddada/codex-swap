@@ -136,6 +136,8 @@ fn execute(cli: &Cli) -> anyhow::Result<()> {
     }
 }
 
+/// CDXC:AgentProviders 2026-12-11 DECISION:
+/// The user: "the dashboard must not run at all unless the user runs its command. By default there should be no speed or memory cost, so nothing starts, polls or stays in memory until someone opens it." A bare `xswap` prints usage as it always did; only `xswap tui` opens the dashboard.
 fn main() {
     #[cfg(unix)]
     if launcher::invoked_as_codex() {
@@ -145,11 +147,7 @@ fn main() {
         }
         return;
     }
-    let mut args = cli::arguments();
-    if args.len() == 1 && picker::interactive_terminal() {
-        args.push("tui".into());
-    }
-    let cli = Cli::parse_from(args);
+    let cli = Cli::parse_from(cli::arguments());
     if let Err(error) = execute(&cli) {
         eprintln!("xswap: {error:#}");
         std::process::exit(1);
