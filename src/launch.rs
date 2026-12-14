@@ -85,11 +85,50 @@ pub fn run(
 
 pub fn run_in_store(
     cli: &Cli,
-    mut store: Store,
+    store: Store,
     identifier: Option<&str>,
     mode: Mode,
     args: &[OsString],
 ) -> Result<()> {
+    prepare_in_store(cli, store, identifier, mode, args)?.execute()
+}
+
+/// The command and the two account leases must travel together, including
+/// when a foreground supervisor starts the next writer in its own terminal.
+pub(crate) struct Prepared {
+    pub(crate) cmd: Command,
+    pub(crate) lease: std::fs::File,
+    pub(crate) snapshot_lease: Option<std::fs::File>,
+    #[cfg(target_os = "linux")]
+    pub(crate) root: std::path::PathBuf,
+    #[cfg(target_os = "linux")]
+    supervise: bool,
+    #[cfg(target_os = "linux")]
+    pane: bool,
+}
+
+impl Prepared {
+    pub(crate) fn execute(self) -> Result<()> {
+        #[cfg(target_os = "linux")]
+        if self.supervise {
+            let pane = self.pane;
+            return crate::restart::supervise(self, pane);
+        }
+        crate::platform::keep_lease_across_exec(&self.lease)?;
+        if let Some(snapshot) = &self.snapshot_lease {
+            crate::platform::keep_lease_across_exec(snapshot)?;
+        }
+        crate::platform::execute(self.cmd, self.lease)
+    }
+}
+
+pub(crate) fn prepare_in_store(
+    cli: &Cli,
+    mut store: Store,
+    identifier: Option<&str>,
+    mode: Mode,
+    args: &[OsString],
+) -> Result<Prepared> {
     if mode == Mode::Restartable {
         #[cfg(target_os = "linux")]
         crate::restart::validate_launch(args)?;
@@ -156,13 +195,15 @@ pub fn run_in_store(
         }
     }
     #[cfg(target_os = "linux")]
-    let supervise = mode == Mode::Restartable
-        || (mode == Mode::Launcher && shared && crate::restart::validate_launch(args).is_ok());
+    let supervise =
+        mode == Mode::Restartable || (shared && crate::restart::validate_launch(args).is_ok());
     #[cfg(unix)]
     let isolated_tui =
         mode == Mode::Launcher || (selected.is_some() && home != store.data.main_home && local_tui);
     #[cfg(not(unix))]
     let isolated_tui = false;
+    #[cfg(target_os = "linux")]
+    let isolated_tui = isolated_tui || supervise;
     if (mode == Mode::Restartable || isolated_tui)
         && !args
             .iter()
@@ -180,18 +221,17 @@ pub fn run_in_store(
     }
     #[cfg(target_os = "linux")]
     let resumed_pane = matches!(cli.command, crate::cli::Action::ResumeSwitched { .. });
-    #[cfg(target_os = "linux")]
-    if supervise || resumed_pane {
-        let root = store.root.clone();
-        drop(store);
-        return crate::restart::supervise(cmd, &root, lease, snapshot_lease, resumed_pane);
-    }
-    crate::platform::keep_lease_across_exec(&lease)?;
-    if let Some(snapshot) = &snapshot_lease {
-        crate::platform::keep_lease_across_exec(snapshot)?;
-    }
-    drop(store);
-    crate::platform::execute(cmd, lease)
+    Ok(Prepared {
+        cmd,
+        lease,
+        snapshot_lease,
+        #[cfg(target_os = "linux")]
+        root: store.root.clone(),
+        #[cfg(target_os = "linux")]
+        supervise: supervise || resumed_pane,
+        #[cfg(target_os = "linux")]
+        pane: resumed_pane,
+    })
 }
 
 /// CDXC:AgentProviders 2026-09-06 WHY:

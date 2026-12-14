@@ -9,6 +9,10 @@ pub(crate) struct SavedSession {
     pub cwd: PathBuf,
     pub old_pid: u32,
     pub terminal: PathBuf,
+    #[serde(default)]
+    pub source_slot: Option<u32>,
+    #[serde(default)]
+    pub progress: Option<String>,
 }
 
 #[derive(Deserialize, Serialize)]
@@ -18,6 +22,10 @@ pub(crate) struct Recovery {
     pub main_home: PathBuf,
     pub sessions: Vec<SavedSession>,
     pub attach: String,
+    #[serde(default)]
+    pub independent: bool,
+    #[serde(default)]
+    pub global_committed: bool,
 }
 
 pub(crate) fn valid_uuid(id: &str) -> bool {

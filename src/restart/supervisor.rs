@@ -7,11 +7,12 @@ use std::{
     io::{self, Write},
     os::fd::AsRawFd,
     os::unix::{
+        ffi::{OsStrExt, OsStringExt},
         fs::{MetadataExt, PermissionsExt},
         process::{CommandExt, ExitStatusExt},
     },
     path::{Path, PathBuf},
-    process::Command,
+    process::{Command, ExitStatus},
 };
 
 fn marker_name(pid: u32) -> Result<String> {
@@ -36,6 +37,13 @@ struct Registration {
     protocol: u32,
     directory_fd: i32,
     pane: bool,
+    #[serde(default)]
+    in_place: bool,
+    // Version 1's original in_place capability was limited to Herdr.
+    #[serde(default)]
+    native_terminal: bool,
+    #[serde(default)]
+    program: Option<Vec<u8>>,
 }
 
 #[derive(Debug, PartialEq, Eq)]
@@ -43,6 +51,9 @@ pub(super) struct Launcher {
     pub(super) pid: u32,
     pub(super) dir: PathBuf,
     pub(super) pane: bool,
+    pub(super) in_place: bool,
+    pub(super) native_terminal: bool,
+    pub(super) program: Option<PathBuf>,
 }
 
 fn registered(root: &Path, pid: u32) -> Result<Option<Launcher>> {
@@ -73,6 +84,12 @@ fn registered(root: &Path, pid: u32) -> Result<Option<Launcher>> {
         pid,
         dir,
         pane: registration.pane,
+        in_place: registration.in_place,
+        native_terminal: registration.native_terminal,
+        program: registration
+            .program
+            .map(std::ffi::OsString::from_vec)
+            .map(PathBuf::from),
     }))
 }
 
@@ -106,15 +123,30 @@ pub(super) fn marker(root: &Path, child: u32) -> Result<Option<Launcher>> {
     ))
 }
 
+// Keep the original JSON shape for already-running tmux-only supervisors.
 #[derive(Serialize, Deserialize, PartialEq, Eq)]
-pub(super) struct Ticket {
-    pub(super) child: u32,
-    pub(super) socket: PathBuf,
-    pub(super) session: String,
-    pub(super) tmux: PathBuf,
+#[serde(untagged, deny_unknown_fields)]
+pub(super) enum Ticket {
+    Tmux {
+        child: u32,
+        socket: PathBuf,
+        session: String,
+        tmux: PathBuf,
+    },
+    InPlace {
+        child: u32,
+        directory: PathBuf,
+    },
 }
 
 impl Ticket {
+    fn recovery_hint(&self) -> &'static str {
+        match self {
+            Self::InPlace { .. } => super::MANUAL_RESUME,
+            Self::Tmux { .. } => "Use the attach command printed by xswap switch.",
+        }
+    }
+
     /// A delayed child exit must not consume the ticket of an aborted switch.
     /// Leave another transaction's ticket (and an exited child's ticket) alone.
     pub(super) fn retract(&self, path: &Path) {
@@ -128,39 +160,73 @@ impl Ticket {
         }
     }
 
-    fn attach(self) -> Result<()> {
-        super::terminals::validate_socket(&self.socket)?;
+    fn attach(self, expected: u32) -> Result<Outcome> {
+        let (child, socket, session, tmux) = match self {
+            Self::InPlace { child, directory } => {
+                ensure!(child == expected, "terminal restart ticket is stale");
+                return Ok(Outcome::Restart(directory));
+            }
+            Self::Tmux {
+                child,
+                socket,
+                session,
+                tmux,
+            } => (child, socket, session, tmux),
+        };
+        ensure!(child == expected, "terminal restart ticket is stale");
+        super::terminals::validate_socket(&socket)?;
         ensure!(
-            self.session
+            session
                 .strip_prefix("xswap-original-")
                 .is_some_and(|n| n.parse::<usize>().is_ok()),
             "invalid original-terminal attach target"
         );
-        ensure!(self.tmux.is_absolute(), "invalid tmux executable path");
-        let err = Command::new(&self.tmux)
+        ensure!(tmux.is_absolute(), "invalid tmux executable path");
+        let err = Command::new(&tmux)
             .arg("-S")
-            .arg(&self.socket)
-            .args(["attach-session", "-t", &self.session])
+            .arg(&socket)
+            .args(["attach-session", "-t", &session])
             .env_remove("TMUX")
             .env_remove("TMUX_PANE")
             .exec();
         Err(err).with_context(|| {
             format!(
                 "attach to resumed Codex with tmux -S {} attach-session -t {}",
-                self.socket.display(),
-                self.session
+                socket.display(),
+                session
             )
         })
     }
 }
 
-pub(crate) fn supervise(
-    mut command: Command,
-    root: &Path,
-    lease: File,
-    snapshot_lease: Option<File>,
-    pane: bool,
-) -> Result<()> {
+pub(super) enum Outcome {
+    Restart(PathBuf),
+    Exited(ExitStatus),
+}
+
+pub(super) fn exit(status: ExitStatus) -> ! {
+    std::process::exit(
+        status
+            .code()
+            .unwrap_or_else(|| 128 + status.signal().unwrap_or(1)),
+    )
+}
+
+pub(crate) fn supervise(prepared: crate::launch::Prepared, pane: bool) -> Result<()> {
+    match run_once(prepared, pane)? {
+        Outcome::Restart(dir) => super::in_place::resume_terminal(dir),
+        Outcome::Exited(status) => exit(status),
+    }
+}
+
+pub(super) fn run_once(prepared: crate::launch::Prepared, pane: bool) -> Result<Outcome> {
+    let crate::launch::Prepared {
+        cmd: mut command,
+        root,
+        lease,
+        snapshot_lease,
+        ..
+    } = prepared;
     let mut original = std::mem::MaybeUninit::uninit();
     ensure!(
         unsafe { libc::tcgetattr(0, original.as_mut_ptr()) } == 0,
@@ -180,6 +246,9 @@ pub(crate) fn supervise(
             protocol: 1,
             directory_fd: directory.as_raw_fd(),
             pane,
+            in_place: !pane,
+            native_terminal: !pane,
+            program: Some(command.get_program().as_bytes().to_owned()),
         },
     )?;
     let parent = unsafe { libc::getpid() };
@@ -217,20 +286,47 @@ pub(crate) fn supervise(
     }
     if let Some(ticket) = ticket {
         ensure!(
-            ticket.child == child.id(),
-            "terminal restart ticket is stale"
-        );
-        ensure!(
             foreground,
-            "original terminal moved to the background; use the attach command printed by xswap switch"
+            "Original terminal moved to the background. {}",
+            ticket.recovery_hint()
         );
         drop(dir);
-        return ticket.attach();
+        return ticket.attach(child.id());
     }
     drop(dir);
-    std::process::exit(
-        status
-            .code()
-            .unwrap_or_else(|| 128 + status.signal().unwrap_or(1)),
-    )
+    Ok(Outcome::Exited(status))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn legacy_registration_and_tmux_ticket_remain_compatible() -> Result<()> {
+        let old: Registration =
+            serde_json::from_str(r#"{"protocol":1,"directory_fd":5,"pane":false}"#)?;
+        assert!(!old.in_place);
+        let wire = serde_json::json!({"child":8,"socket":"/tmp/socket",
+                "session":"xswap-original-1","tmux":"/usr/bin/tmux"});
+        let ticket: Ticket = serde_json::from_value(wire.clone())?;
+        assert!(matches!(ticket, Ticket::Tmux { child: 8, .. }));
+        assert!(ticket.recovery_hint().contains("attach command"));
+        assert_eq!(serde_json::to_value(ticket)?, wire);
+        Ok(())
+    }
+
+    #[test]
+    fn in_place_ticket_is_for_one_child_only() -> Result<()> {
+        let ticket = Ticket::InPlace {
+            child: 42,
+            directory: PathBuf::from("/tmp/example"),
+        };
+        let mut wire = serde_json::to_value(&ticket)?;
+        assert!(ticket.recovery_hint().contains("resume UUID"));
+        assert!(!ticket.recovery_hint().contains("attach command"));
+        assert!(ticket.attach(43).is_err());
+        wire["session"] = "xswap-original-0".into();
+        assert!(serde_json::from_value::<Ticket>(wire).is_err());
+        Ok(())
+    }
 }

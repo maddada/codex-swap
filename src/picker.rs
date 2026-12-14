@@ -142,6 +142,8 @@ impl DashboardAccounts {
     fn perform(&self, cli: &Cli, action: dashboard::Action) -> Result<String> {
         use dashboard::Action;
         let index = match action {
+            #[cfg(target_os = "linux")]
+            Action::MoveSession(index, _) => index,
             Action::Run { index, .. }
             | Action::Switch { index, .. }
             | Action::LaunchDefault(index)
@@ -178,6 +180,11 @@ impl DashboardAccounts {
                 };
                 crate::launch::run_in_store(cli, store, Some(&slot), mode, &[])?;
                 Ok("Codex finished.".into())
+            }
+            #[cfg(target_os = "linux")]
+            Action::MoveSession(_, prompt) => {
+                Store::require_enabled(&current)?;
+                crate::restart::pick(cli, store, current, prompt)
             }
             Action::Switch { prompt, .. } => {
                 Store::require_enabled(&current)?;

@@ -19,17 +19,21 @@ fn target(slot: u32, alias: Option<&str>) -> String {
 pub(crate) fn confirm_restart(
     slot: u32,
     alias: Option<&str>,
-    sessions: &[(u32, &str, &Path)],
+    sessions: &[(u32, &str, &Path, &str)],
     prompt: RestartPrompt,
+    independent: bool,
 ) -> Result<bool> {
     let target = target(slot, alias);
     session_dialog(
         prompt,
         &format!("Restart {} Codex session(s)?", sessions.len()),
-        ["Cancel", "Restart & resume"],
+        &["Cancel".into(), "Restart & resume".into()],
         "↑/↓ select   Enter choose   PgUp/PgDn scroll   Esc cancel",
         |frame| {
             frame.line(None, 2, Ink::Accent, &target);
+            if independent {
+                frame.line(None, 2, Ink::Muted, "Only the selected session moves. Main login and launch default stay unchanged.");
+            }
             frame.line(
                 None,
                 2,
@@ -42,13 +46,13 @@ pub(crate) fn confirm_restart(
                 Ink::Muted,
                 "Each session resumes its saved conversation in its original project.",
             );
-            for (pid, uuid, cwd) in sessions {
+            for (pid, uuid, cwd, route) in sessions {
                 frame.space();
                 frame.line(
                     None,
                     2,
                     Ink::Strong,
-                    &format!("PID {pid}   {}", layout::label(uuid)),
+                    &format!("PID {pid}   {}   {route}", layout::label(uuid)),
                 );
                 frame.line(
                     None,
@@ -58,7 +62,7 @@ pub(crate) fn confirm_restart(
                 );
             }
         },
-    )
+    ).map(|(choice, _)| choice == 1)
 }
 
 pub(crate) fn show_blocked(
@@ -70,7 +74,7 @@ pub(crate) fn show_blocked(
     session_dialog(
         prompt,
         "Sessions that need manual attention",
-        ["Back", "New launches only"],
+        &["Back".into(), "New launches only".into()],
         "↑/↓ select   Enter choose   PgUp/PgDn scroll   Esc back",
         |frame| {
             frame.line(None, 2, Ink::Accent, &target);
@@ -84,28 +88,29 @@ pub(crate) fn show_blocked(
                 None,
                 2,
                 Ink::Muted,
-                "For a full switch, finish or close the listed sessions and try again.",
+                "Use Move a session for a verified terminal, or finish the listed sessions before a full switch.",
             );
             frame.line(None, 2, Ink::Muted, super::FUTURE_SCOPE);
         },
-    )
+    ).map(|(choice, _)| choice == 1)
 }
 
 fn session_dialog(
     prompt: RestartPrompt,
     title: &str,
-    choices: [&str; 2],
+    items: &[String],
     hint: &str,
     summary: impl Fn(&mut Frame),
-) -> Result<bool> {
+) -> Result<(usize, RestartPrompt)> {
     let mut screen = Screen::open()?;
     let mut out = io::BufWriter::new(io::stdout());
-    let items = choices.map(str::to_owned);
+    let mut menu_top = 0usize;
     let mut selection = 0;
     let mut top: usize = 0;
     let mut pressed = None;
     let mut clicks = super::PageClicks::default();
     clicks.enter(prompt.opener);
+    let mut opener = None;
     let accepted = loop {
         let (width, height) = terminal::size()?;
         let mut frame = Frame::switch_panel(width, height, items.len());
@@ -113,13 +118,16 @@ fn session_dialog(
             summary(&mut frame);
         }
         top = top.min(frame.max_summary_top());
+        menu_top = menu_top
+            .min(selection)
+            .max((selection + 1).saturating_sub(frame.menu_page().max(1)));
         frame.draw(
             &mut out,
-            &items,
+            items,
             title,
             selection,
             top,
-            0,
+            menu_top,
             prompt.tide,
             None,
             hint,
@@ -141,25 +149,28 @@ fn session_dialog(
             Event::Key(key) if key.kind != KeyEventKind::Release => {
                 pressed = None;
                 if key.code == KeyCode::Char('c') && key.modifiers.contains(KeyModifiers::CONTROL) {
-                    break false;
+                    break 0;
                 }
                 if !(key.modifiers - KeyModifiers::SHIFT).is_empty() {
                     continue;
                 }
                 match key.code {
-                    KeyCode::Esc | KeyCode::Char('q' | 'Q') => break false,
+                    KeyCode::Esc | KeyCode::Char('q' | 'Q') => break 0,
                     _ if !frame.fits() => (),
-                    KeyCode::Up | KeyCode::Left => selection = 0,
-                    KeyCode::Down | KeyCode::Right => selection = 1,
-                    KeyCode::Tab | KeyCode::BackTab => selection = 1 - selection,
+                    KeyCode::Up | KeyCode::Left => selection = selection.saturating_sub(1),
+                    KeyCode::Down | KeyCode::Right => {
+                        selection = (selection + 1).min(items.len() - 1)
+                    }
+                    KeyCode::Tab => selection = (selection + 1) % items.len(),
+                    KeyCode::BackTab => selection = (selection + items.len() - 1) % items.len(),
                     KeyCode::PageUp => top = top.saturating_sub(frame.summary_page()),
                     KeyCode::PageDown => top = top.saturating_add(frame.summary_page()),
-                    KeyCode::Enter => break selection == 1,
+                    KeyCode::Enter => break selection,
                     _ => (),
                 }
             }
             Event::Mouse(m) if frame.fits() => {
-                let item = match frame.hit(m.column, m.row, top, 0) {
+                let item = match frame.hit(m.column, m.row, top, menu_top) {
                     Some(Target::Item(i)) => Some(i),
                     _ => None,
                 };
@@ -175,7 +186,8 @@ fn session_dialog(
                         }
                     }
                     MouseEventKind::Up(MouseButton::Left) if item.is_some() && item == pressed => {
-                        break selection == 1;
+                        opener = Some((m.column, m.row));
+                        break selection;
                     }
                     MouseEventKind::ScrollDown => {
                         pressed = None;
@@ -192,5 +204,36 @@ fn session_dialog(
         }
     };
     screen.restore()?;
-    Ok(accepted)
+    Ok((accepted, RestartPrompt { opener, ..prompt }))
+}
+
+pub(crate) fn pick_session(
+    prompt: RestartPrompt,
+    rows: &[String],
+    blocked: &[String],
+) -> Result<Option<(usize, RestartPrompt)>> {
+    let mut items = vec!["Back".to_string()];
+    items.extend(rows.iter().map(|s| layout::label(s)));
+    session_dialog(
+        prompt,
+        "Move a session",
+        &items,
+        "↑↓ select   Enter review   PgUp/PgDn reasons   Esc back",
+        |frame| {
+            frame.line(
+                None,
+                2,
+                Ink::Accent,
+                &format!(
+                    "{} eligible, {} blocked. Other sessions keep running.",
+                    rows.len(),
+                    blocked.len()
+                ),
+            );
+            for reason in blocked {
+                frame.line(None, 2, Ink::Muted, &layout::label(reason));
+            }
+        },
+    )
+    .map(|(choice, prompt)| choice.checked_sub(1).map(|index| (index, prompt)))
 }
