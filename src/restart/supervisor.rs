@@ -140,6 +140,13 @@ pub(super) enum Ticket {
 }
 
 impl Ticket {
+    fn recovery_hint(&self) -> &'static str {
+        match self {
+            Self::InPlace { .. } => super::MANUAL_RESUME,
+            Self::Tmux { .. } => "Use the attach command printed by xswap switch.",
+        }
+    }
+
     /// A delayed child exit must not consume the ticket of an aborted switch.
     /// Leave another transaction's ticket (and an exited child's ticket) alone.
     pub(super) fn retract(&self, path: &Path) {
@@ -280,7 +287,8 @@ pub(super) fn run_once(prepared: crate::launch::Prepared, pane: bool) -> Result<
     if let Some(ticket) = ticket {
         ensure!(
             foreground,
-            "original terminal moved to the background; use the attach command printed by xswap switch"
+            "Original terminal moved to the background. {}",
+            ticket.recovery_hint()
         );
         drop(dir);
         return ticket.attach(child.id());
@@ -302,6 +310,7 @@ mod tests {
                 "session":"xswap-original-1","tmux":"/usr/bin/tmux"});
         let ticket: Ticket = serde_json::from_value(wire.clone())?;
         assert!(matches!(ticket, Ticket::Tmux { child: 8, .. }));
+        assert!(ticket.recovery_hint().contains("attach command"));
         assert_eq!(serde_json::to_value(ticket)?, wire);
         Ok(())
     }
@@ -313,6 +322,8 @@ mod tests {
             directory: PathBuf::from("/tmp/example"),
         };
         let mut wire = serde_json::to_value(&ticket)?;
+        assert!(ticket.recovery_hint().contains("resume UUID"));
+        assert!(!ticket.recovery_hint().contains("attach command"));
         assert!(ticket.attach(43).is_err());
         wire["session"] = "xswap-original-0".into();
         assert!(serde_json::from_value::<Ticket>(wire).is_err());

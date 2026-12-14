@@ -25,6 +25,11 @@ static void ignore_first_term(int sig) {
     signal(sig, SIG_DFL);
 }
 
+static void exit_cleanly(int sig) {
+    (void)sig;
+    _exit(0);
+}
+
 static void start_tool(void) {
     pid_t child = fork();
     if (child < 0)
@@ -49,6 +54,10 @@ int main(int argc, char **argv) {
         return 2;
     if (access("fail-resume", F_OK) == 0 || unlink("fail-once") == 0)
         return 17;
+    if (unlink("exit-once") == 0)
+        return 0;
+    if (access("allow-clean-exit", F_OK) == 0)
+        signal(SIGUSR1, exit_cleanly);
     if (access("keep-tool", F_OK) == 0)
         start_tool();
     if (unlink("ignore-first-term") == 0)
@@ -76,6 +85,8 @@ int main(int argc, char **argv) {
             fail("second log");
     }
     int resume = access("started", F_OK) == 0;
+    if (resume && access("delay-report", F_OK) == 0)
+        usleep(350000);
     FILE *report = fopen(resume ? "resumed.tmp" : "started.tmp", "w");
     if (!report)
         fail("write test observation");

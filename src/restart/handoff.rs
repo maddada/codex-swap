@@ -98,7 +98,7 @@ impl Handoff {
         let mut lines = Vec::new();
         if !self.native.is_empty() {
             if recovery {
-                lines.push("If the original terminal no longer has a writer, use `xswap run ACCOUNT --restartable -- resume UUID` from the saved project.".to_owned());
+                lines.push(super::MANUAL_RESUME.to_owned());
             } else {
                 lines.push("Supervised sessions resumed in their original terminals.".to_owned());
             }
@@ -141,14 +141,25 @@ impl Handoff {
     }
 
     pub(super) fn failed(&mut self, i: usize) -> bool {
-        self.native
-            .get_mut(&i)
-            .is_some_and(in_place::Terminal::failed)
+        if let Some(terminal) = self.native.get_mut(&i) {
+            terminal.failed()
+        } else {
+            self.tmux
+                .as_ref()
+                .is_some_and(|t| t.exited(self.windows[&i].index))
+        }
     }
 
     pub(super) fn verified(&mut self, i: usize, pid: u32, uuid: &str) {
         // Once the writer is verified, report context problems separately.
         // A second launch could lose input or compete for its writer lock.
+        if let (Some(terms), Some(window)) = (&mut self.tmux, self.windows.get(&i)) {
+            if let Err(error) = terms.writer_verified(window.index) {
+                self.warnings.push(format!(
+                    "Could not reset tmux exit behavior for {uuid}. {error:#}"
+                ));
+            }
+        }
         let Ok(env) = std::fs::read(format!("/proc/{pid}/environ")) else {
             self.warnings
                 .push(format!("Could not verify the environment for {uuid}."));

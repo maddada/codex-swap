@@ -622,12 +622,10 @@ impl Terminals {
         values.push(program.as_os_str());
         values.extend(args.iter().map(|s| s.as_os_str()));
         Self::write_args(&record, &values)?;
-        // Codex may exit cleanly on SIGTERM. Its already-attached clients must
-        // stay in this pane until the replacement process has started.
-        if window.original.is_some() {
-            Self::retain_window(window, true)?;
-            self.panes[i].retain_on_exit = true;
-        }
+        // Both the original and the replacement may exit successfully before
+        // we have a writer. Keep even a new pane available for recovery.
+        Self::retain_window(window, true)?;
+        self.panes[i].retain_on_exit = true;
         self.panes[i].state = PaneState::Staged;
         Ok(())
     }
@@ -700,9 +698,20 @@ impl Terminals {
             "dispatch Codex resume",
         )?;
         self.panes[i].state = PaneState::Dispatched;
-        if self.panes[i].retain_on_exit {
-            Self::retain_window(&self.panes[i], false)?;
-            self.panes[i].retain_on_exit = false;
+        Ok(())
+    }
+
+    pub(super) fn exited(&self, i: usize) -> bool {
+        let pane = &self.panes[i];
+        pane.state == PaneState::Dispatched
+            && Self::state(&pane.socket, &pane.id).is_ok_and(|state| state.starts_with("1:"))
+    }
+
+    pub(super) fn writer_verified(&mut self, i: usize) -> Result<()> {
+        let pane = &mut self.panes[i];
+        if pane.retain_on_exit {
+            Self::retain_window(pane, false)?;
+            pane.retain_on_exit = false;
         }
         Ok(())
     }
@@ -712,6 +721,7 @@ impl Drop for Terminals {
     fn drop(&mut self) {
         for pane in self.panes.iter().filter(|p| p.retain_on_exit) {
             if !self.preserved
+                || pane.state == PaneState::Dispatched
                 || pane.original.as_ref().is_some_and(|(pid, uuid)| {
                     Self::verify_original(&pane.socket, &pane.id, *pid, uuid).is_ok()
                 })

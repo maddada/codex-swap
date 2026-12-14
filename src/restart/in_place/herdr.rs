@@ -14,8 +14,28 @@ use std::{
         net::UnixStream,
     },
     path::Path,
-    time::{Duration, SystemTime, UNIX_EPOCH},
+    time::{Duration, Instant, SystemTime, UNIX_EPOCH},
 };
+
+// A per-read timeout alone lets a trickle of bytes stall the entire batch.
+fn read_reply(stream: &UnixStream, deadline: Instant) -> Result<Vec<u8>> {
+    let mut reader = BufReader::new(stream.take(128 * 1024));
+    let mut bytes = Vec::new();
+    loop {
+        let remaining = deadline.saturating_duration_since(Instant::now());
+        ensure!(!remaining.is_zero(), "Herdr reply timed out");
+        stream.set_read_timeout(Some(remaining))?;
+        let chunk = reader.fill_buf().context("read Herdr reply")?;
+        ensure!(!chunk.is_empty(), "incomplete or oversized Herdr reply");
+        if let Some(end) = chunk.iter().position(|b| *b == b'\n') {
+            bytes.extend_from_slice(&chunk[..end]);
+            return Ok(bytes);
+        }
+        bytes.extend_from_slice(chunk);
+        let consumed = chunk.len();
+        reader.consume(consumed);
+    }
+}
 
 fn call(path: &Path, method: &str, params: Value) -> Result<Value> {
     let socket = Socket::new(Domain::UNIX, Type::STREAM, None)?;
@@ -25,15 +45,14 @@ fn call(path: &Path, method: &str, params: Value) -> Result<Value> {
     socket.set_nonblocking(false)?;
     let mut stream: UnixStream = socket.into();
     peer(&stream)?;
-    let timeout = Some(Duration::from_millis(350));
-    stream.set_write_timeout(timeout)?;
-    stream.set_read_timeout(timeout)?;
+    let timeout = Duration::from_millis(350);
+    let deadline = Instant::now() + timeout;
+    stream.set_write_timeout(Some(timeout))?;
     let request = json!({"id": "xswap", "method": method, "params": params});
     let mut bytes = serde_json::to_vec(&request)?;
     bytes.push(b'\n');
     stream.write_all(&bytes)?;
-    let mut bytes = Vec::new();
-    BufReader::new(stream.take(128 * 1024)).read_until(b'\n', &mut bytes)?;
+    let bytes = read_reply(&stream, deadline)?;
     let mut reply: Value = serde_json::from_slice(&bytes)?;
     ensure!(
         reply["id"] == "xswap" && reply["result"].is_object(),
@@ -90,6 +109,32 @@ pub(super) fn link(env: &[u8], pane: &[u8], pid: u32, uuid: &str) -> Result<()> 
 mod tests {
     use super::*;
     use std::os::unix::net::UnixListener;
+
+    #[test]
+    fn reply_is_limited_to_one_line_and_one_deadline() -> Result<()> {
+        let (client, mut server) = UnixStream::pair()?;
+        server.write_all(b"first\nsecond\n")?;
+        assert_eq!(
+            read_reply(&client, Instant::now() + Duration::from_secs(1))?,
+            b"first"
+        );
+
+        let (client, mut server) = UnixStream::pair()?;
+        let deadline = Instant::now() + Duration::from_millis(80);
+        let slow = std::thread::spawn(move || {
+            for byte in b"too slow\n" {
+                if server.write_all(&[*byte]).is_err() {
+                    break;
+                }
+                std::thread::sleep(Duration::from_millis(25));
+            }
+        });
+        let result = read_reply(&client, deadline);
+        drop(client);
+        slow.join().unwrap();
+        assert!(result.is_err());
+        Ok(())
+    }
 
     #[test]
     #[ignore = "requires a local Unix socket"]

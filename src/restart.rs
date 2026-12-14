@@ -36,6 +36,9 @@ use std::{
     time::{Duration, Instant},
 };
 
+const WRITER_TIMEOUT: Duration = Duration::from_secs(15);
+const MANUAL_RESUME: &str = "If the original terminal no longer has a writer, use `xswap run ACCOUNT --restartable -- resume UUID` from the saved project.";
+
 pub fn should_offer(cli: &Cli) -> bool {
     cli.stop_policy() == StopCodex::Ask && io::stdin().is_terminal() && io::stderr().is_terminal()
 }
@@ -220,12 +223,12 @@ fn dispatch(
             Err(e) => failures.push(format!("{}: {e:#}", s.uuid)),
         }
     }
-    let until = Instant::now() + Duration::from_secs(15);
+    let until = Instant::now() + WRITER_TIMEOUT;
     while !pending.is_empty() && Instant::now() < until {
         pending.retain(|(i, s)| {
             if terminals.failed(*i) {
                 failures.push(format!(
-                    "{}: Codex exited before writer verification",
+                    "{}: Codex exited, resumed writer not confirmed",
                     s.uuid
                 ));
                 return false;
@@ -704,7 +707,7 @@ impl Plan {
                         .context("another writer owns the saved thread")?;
                     drop((writer, store));
                     terminals.recover(i, &exe, original_args)?;
-                    let deadline = Instant::now() + Duration::from_secs(10);
+                    let deadline = Instant::now() + WRITER_TIMEOUT;
                     while !verified_writer(&mut terminals, i, &root, &home, &bin, s) {
                         ensure!(
                             !terminals.failed(i) && Instant::now() < deadline,

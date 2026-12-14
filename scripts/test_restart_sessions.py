@@ -36,6 +36,17 @@ def eventually(probe, why, timeout=12):
     raise AssertionError(why)
 
 
+def resumed_report(cwd, previous=None):
+    # Acquiring the writer lock precedes the fixture's atomic report rename.
+    def read():
+        try:
+            rows = (cwd / "resumed").read_text().splitlines()
+        except FileNotFoundError:
+            return None
+        return rows if rows[0] != previous else None
+    return eventually(read, "Fixture did not publish a new resumed PID")
+
+
 class Fixture:
     def __init__(self, root, binary):
         self.root = root
@@ -302,6 +313,7 @@ def exercise(f):
         assert rc != 0 and all(uuid in config_prompt for uuid in SESSIONS), config_prompt
         f.env["VIRTUAL_ENV"] = "wrong switcher venv"
         text = switch_in_dashboard(f, SESSIONS, approve=True)
+        reports = {cwd: resumed_report(cwd) for _, _, cwd, *_ in sessions}
         assert_tools()
         assert (sessions[0][2] / "environment").read_text().splitlines() == ["venv one", os.defpath]
         assert (supervised[2] / "environment").read_text().splitlines() == ["venv 'two'", env_two["PATH"]]
@@ -318,8 +330,7 @@ def exercise(f):
         assert sorted(entry["uuid"] for entry in records["sessions"]) == sorted(SESSIONS)
         assert records["targetSlot"] == 2 and records["mainHome"] == str(f.main)
         for session, (child, _, cwd, rollout, original) in zip(SESSIONS, sessions):
-            eventually(lambda: (cwd / "resumed").exists(), f"Session {session} was not restarted: {text}")
-            pid, home, owner, *argv = (cwd / "resumed").read_text().splitlines()
+            pid, home, owner, *argv = reports[cwd]
             old_pid = (cwd / "started").read_text().splitlines()[0]
             assert old_pid != pid and not Path(f"/proc/{old_pid}").exists()
             entry, = [r for r in records["sessions"] if r["uuid"] == session]
@@ -334,7 +345,7 @@ def exercise(f):
         original_client = sessions[1][0]
         entry, = [r for r in records["sessions"] if r["uuid"] == SESSIONS[1]]
         def original_attached():
-            pid = (supervised[2] / "resumed").read_text().splitlines()[0]
+            pid = reports[supervised[2]][0]
             return (os.getpgid(int(pid)) == original_client.pid
                     and Path(f"/proc/{pid}/fd/0").readlink() == Path(entry["terminal"])
                     and b"XSWAP_RESUMED_PANE" not in process_environment(pid))
@@ -345,15 +356,15 @@ def exercise(f):
             ).strip() for socket in Path("/tmp").glob("xswap-resume-*/socket")}
         servers_before = active_servers()
         assert len(servers_before) == 1, servers_before
-        previous = {(cwd / "resumed").read_text().splitlines()[0] for _, _, cwd, *_ in sessions}
         code, text = f.switch(["config", "unset", "default-account"], b"[y/N]", b"y\n")
         assert code == 0, text
         assert match[1] in text and active_servers() == servers_before, text
+        reports = {cwd: resumed_report(cwd, rows[0]) for cwd, rows in reports.items()}
         assert original_attached()
         assert_tools()
         for session, (_, _, cwd, rollout, original) in zip(SESSIONS, sessions):
-            pid, home, owner, *argv = (cwd / "resumed").read_text().splitlines()
-            assert pid not in previous and Path(f"/proc/{pid}").is_dir()
+            pid, home, owner, *argv = reports[cwd]
+            assert Path(f"/proc/{pid}").is_dir()
             assert Path(home) == f.main and owner == "alpha" and argv[-2:] == ["resume", session]
             assert rollout.read_text() == original
         # Failure in one Codex after the account transaction must be reported
@@ -420,7 +431,7 @@ def upgraded_executable(f):
 
         code, text = f.switch(["switch", "beta", "--restart-sessions"], b"[y/N]", b"y\n")
         assert code == 0 and "Verified resumed " + SESSIONS[0] in text, text
-        pid, home, owner, *args = (cwd / "resumed").read_text().splitlines()
+        pid, home, owner, *args = resumed_report(cwd)
         assert old.poll() is not None and Path(f"/proc/{pid}/exe").samefile(f.fake)
         assert Path(home) == f.main and owner == "beta" and args[-2:] == ["resume", SESSIONS[0]]
         assert rollout.read_text() == original
@@ -476,7 +487,7 @@ def idle_handoff(f):
             update()
             code, text = f.switch(args, b"[y/N]", b"y\n")
             assert code == 0 and "Verified resumed " + SESSIONS[0] in text, text
-            assert (cwd / "resumed").read_text().splitlines()[2] == "beta"
+            assert resumed_report(cwd)[2] == "beta"
             assert db.execute("SELECT id FROM threads").fetchall() == [(SESSIONS[0],)]
         print("OK: idle writer matched the active shared index, unsafe and changed rows rejected")
     finally:
@@ -501,7 +512,7 @@ def guardian_handoff(f):
         path.write_text(json.dumps(header) + "\n")
         code, text = f.switch(["switch", "beta", "--restart-sessions"], b"[y/N]", b"y\n")
         assert code == 0 and "Verified resumed " + SESSIONS[0] in text, text
-        assert (cwd / "resumed").read_text().splitlines()[2] == "beta"
+        assert resumed_report(cwd)[2] == "beta"
         receipt, = f.data.glob("resume-*.json")
         assert [row["uuid"] for row in json.loads(receipt.read_text())["sessions"]] == [SESSIONS[0]]
         print("OK: only a verified guardian can accompany the resumed CLI thread")
@@ -544,7 +555,7 @@ def selected_move(f):
         rc, text = f.switch(args, b"[y/N]", b"y\n")
         assert rc == 0 and "Verified resumed " + SESSIONS[0] in text, text
         assert other.poll() is None and [p.read_bytes() for p in (f.registry, f.main_auth)] == before
-        resumed = (cwd / "resumed").read_text().splitlines()
+        resumed = resumed_report(cwd)
         assert resumed[2] == "beta" and Path(resumed[1]) != f.main
         assert json.loads(next(f.data.glob("resume-*.json")).read_text())["independent"]
         print("OK: moved only the selected session with another blocked, both defaults unchanged")
@@ -590,10 +601,11 @@ def original_tmux(f, legacy=False):
         if legacy and not f.old_xswap:
             legacy_registration(f)
         f.env.update(TMUX_USER_VAR="switch-value", TMUX="/tmp/switcher,42,0", TMUX_PANE="%42")
+        pid = initial
         for slot in ["beta", "alpha"]:
             rc, text = f.switch(["switch", slot, "--restart-sessions"], b"[y/N]", b"y\n")
             assert rc == 0 and "tmux -S" not in text, text
-            pid = (cwd / "resumed").read_text().splitlines()[0]
+            pid = resumed_report(cwd, pid)[0]
             check_environment(env, pid)
             assert pane() == original and client.poll() is None
             assert Path(f"/proc/{pid}/fd/0").readlink() == Path(original.split()[2])
@@ -622,11 +634,13 @@ def detached_context(f):
                      SWITCH_ONLY="must stay absent", LD_LIBRARY_PATH="/switch", HTTP_PROXY="wrong",
                      CONDA_PREFIX_2="/other", SSH_AUTH_SOCK="/tmp/other", CUDA_VISIBLE_DEVICES="wrong",
                      OPENAI_API_KEY="switch-key", CODEX_ACCESS_TOKEN="wrong")
+        previous = {}
         for name in ("beta", "alpha"):
             rc, text = f.switch(["switch", name, "--restart-sessions"], b"[y/N]", b"y\n")
             assert rc == 0 and "tmux -S" in text and "Launch environment changed" not in text, text
             for _, cwd, original in origins:
-                pid, _, owner, *_ = (cwd / "resumed").read_text().splitlines()
+                pid, _, owner, *_ = resumed_report(cwd, previous.get(cwd))
+                previous[cwd] = pid
                 env = process_environment(pid)
                 assert owner == name
                 for key, value in original.items():
@@ -682,7 +696,7 @@ def replaced_program(f, legacy=False):
         install()
         rc, text = f.switch(args, b"[y/N]", b"y\n")
         assert rc == 0 and "original terminal" in text and "tmux -S" not in text, text
-        pid = (cwd / "resumed").read_text().splitlines()[0]
+        pid = resumed_report(cwd)[0]
         assert process_environment(pid)[b"PROJECT_WRAPPER"] == b"original"
         check_environment(env, pid)
         assert os.getpgid(int(pid)) == old.pid
@@ -735,9 +749,9 @@ def project_context(f, herdr=False, legacy=False):
                      HTTP_PROXY="http://127.0.0.1:65530", OPENAI_API_KEY="wrong", CUDA_VISIBLE_DEVICES="5")
         rc, text = f.switch(["switch", "beta", "--restart-sessions"], b"[y/N]", b"y\n")
         assert rc == 0 and "Launch environment changed" not in text, text
-        def check(row, slot):
+        def check(row, slot, previous=None):
             old, _, cwd, program, original, tty, env = row
-            pid, _, owner, *_ = (cwd / "resumed").read_text().splitlines()
+            pid, _, owner, *_ = resumed_report(cwd, previous)
             assert owner == slot and pid != original
             if not Path(f"/proc/{pid}/exe").samefile(program):
                 issues.append("used switching shell's binary")
@@ -755,12 +769,12 @@ def project_context(f, herdr=False, legacy=False):
         before = [p.read_bytes() for p in (f.registry, f.main_auth)]
         rc, text = f.switch(["sessions", "--to", "alpha", "--pid", pids[0]], b"[y/N]", b"y\n")
         assert rc == 0, text
-        second = check(rows[0], "alpha")
+        second = check(rows[0], "alpha", pids[0])
         assert check(rows[1], "beta") == pids[1] and second != pids[0]
         (rows[0][2] / "fail-once").touch()
         rc, text = f.switch(["sessions", "--to", "beta", "--pid", second], b"[y/N]", b"y\n")
         assert rc and "Restored " + SESSIONS[0] in text, text
-        assert check(rows[0], "alpha") != second and not issues, issues
+        assert check(rows[0], "alpha", second) != second and not issues, issues
         assert before == [p.read_bytes() for p in (f.registry, f.main_auth)]
         print(f"OK: per-project environment, executable, PTY, repeated move and rollback (Herdr={herdr}, old={legacy})")
     finally:
@@ -786,9 +800,9 @@ def herdr_handoff(f, legacy=False):
     initial = (cwd / "started").read_text().splitlines()[0]
     tty = Path(f"/proc/{initial}/fd/0").readlink()
 
-    def verify(owner):
+    def verify(owner, previous):
         assert old.poll() is None, os.read(master, 4096)
-        pid, home, actual, *args = (cwd / "resumed").read_text().splitlines()
+        pid, home, actual, *args = resumed_report(cwd, previous)
         assert actual == owner and args[-2:] == ["resume", SESSIONS[0]], (pid, home, actual, args)
         assert Path(f"/proc/{pid}/fd/0").readlink() == tty
         assert os.getpgid(int(pid)) == old.pid
@@ -810,18 +824,18 @@ def herdr_handoff(f, legacy=False):
         rc, text = f.switch(args, b"[y/N]", b"y\n")
         assert rc == 0 and "Verified resumed " + SESSIONS[0] in text and "tmux -S" not in text, text
         assert "Herdr tracking was not confirmed" in text, text  # no server on the test socket
-        pid = verify("beta")
+        pid = verify("beta", initial)
         assert pid != initial
         f.env["PATH"] = str(f.root / "no-tmux")
         before = [p.read_bytes() for p in (f.registry, f.main_auth)]
         rc, text = f.switch(["sessions", "--to", "alpha", "--pid", pid], b"[y/N]", b"y\n")
         assert rc == 0 and "Verified resumed " + SESSIONS[0] in text, text
-        second = verify("alpha")
+        second = verify("alpha", pid)
         assert second != pid and before == [p.read_bytes() for p in (f.registry, f.main_auth)]
         (cwd / "fail-once").touch()
         rc, text = f.switch(["sessions", "--to", "beta", "--pid", second], b"[y/N]", b"y\n")
         assert rc and "Restored " + SESSIONS[0] in text, text
-        last = verify("alpha")
+        last = verify("alpha", second)
         os.kill(int(last), signal.SIGTERM)
         assert old.wait(timeout=4) == 128 + signal.SIGTERM
         assert not marker.exists()
@@ -847,7 +861,7 @@ def nested_herdr(f):
         rc, text = f.switch(["switch", "beta", "--restart-sessions"], b"[y/N]", b"y\n")
         assert rc == 0 and "tmux -S" in text, text
         f.binary = new
-        inner = (cwd / "resumed").read_text().splitlines()[0]
+        inner = resumed_report(cwd)[0]
         assert Path(f"/proc/{inner}/fd/0").readlink() != tty
         # The old writer inherited the switching shell's Herdr environment.
         # Only the attached original tmux client knows the correct pane.
@@ -870,7 +884,7 @@ def nested_herdr(f):
                    "eligible client did not reappear after extra viewer detached")
         rc, text = f.switch(["sessions", "--to", "alpha", "--pid", inner], b"[y/N]", b"y\n")
         assert rc == 0 and "Verified resumed " + SESSIONS[0] in text, text
-        moved = (cwd / "resumed").read_text().splitlines()[0]
+        moved = resumed_report(cwd, inner)[0]
         assert Path(f"/proc/{moved}/fd/0").readlink() == tty, text
         assert os.getpgid(int(moved)) == client.pid
         env = Path(f"/proc/{moved}/environ").read_bytes().split(b"\0")
@@ -891,7 +905,7 @@ def mixed_terminals(f):
         assert rc == 0 and "tmux -S" in text and "Herdr" in text, text
         assert old.poll() is None and other.poll() is not None
         for folder, native in [(cwd, True), (project, False)]:
-            pid = (folder / "resumed").read_text().splitlines()[0]
+            pid = resumed_report(folder)[0]
             env = Path(f"/proc/{pid}/environ").read_bytes().split(b"\0")
             assert (b"HERDR_PANE_ID=w2:p1" in env) == native
             assert (b"XSWAP_RESUMED_PANE=1" in env) != native
@@ -910,7 +924,7 @@ def rollback_stopped(f):
     try:
         rc, text = f.switch(["switch", "beta", "--restart-sessions"], b"[y/N]", b"y\n")
         assert rc and "Restored " + SESSIONS[0] in text, text
-        assert second.poll() is None and (cwd / "resumed").read_text().splitlines()[2] == "alpha"
+        assert second.poll() is None and resumed_report(cwd)[2] == "alpha"
         receipt = json.loads(next(f.data.glob("resume-*.json")).read_text())
         assert [s["progress"] for s in receipt["sessions"]] == ["originalRestored", "originalRunning"]
         assert json.loads(f.main_auth.read_text()) == f.auth["alpha"]
@@ -927,12 +941,38 @@ def failed_target_launch(f):
         code, text = f.switch(["switch", "beta", "--restart-sessions"], b"[y/N]", b"y\n")
         assert code != 0 and "Restored " + SESSIONS[0] in text, text
         assert json.loads(f.main_auth.read_text()) == f.auth["beta"]
-        resumed = (cwd / "resumed").read_text().splitlines()
+        resumed = resumed_report(cwd)
         assert resumed[2] == "alpha" and Path(resumed[1]) != f.main
         receipt = json.loads(next(f.data.glob("resume-*.json")).read_text())
         assert receipt["globalCommitted"] and receipt["sessions"][0]["progress"] == "originalRestored"
         assert old.poll() is None
         print("OK: failed target startup restores the original account independently after commit")
+    finally:
+        os.close(master)
+
+
+def detached_clean_exit(f):
+    """A clean exit before the writer opens must still allow a recovery launch."""
+    registry = json.loads(f.registry.read_text())
+    registry["accounts"][1]["shareHistory"] = True
+    f.registry.write_text(json.dumps(registry))
+    child, master, cwd, *_ = start_session(f, "clean-exit", SESSIONS[0], standalone=True,
+                                           flags=("allow-clean-exit", "delay-report"))
+    try:
+        before = [p.read_bytes() for p in (f.registry, f.main_auth)]
+        pid = str(child.pid)
+        for _ in range(2):
+            (cwd / "exit-once").touch()
+            code, text = f.switch(["sessions", "--to", "beta", "--pid", pid], b"[y/N]", b"y\n")
+            assert code and "Restored " + SESSIONS[0] in text, text
+            pid, _, owner, *_ = resumed_report(cwd, pid)
+            assert owner == "alpha" and child.poll() is not None
+            assert before == [p.read_bytes() for p in (f.registry, f.main_auth)]
+        socket = re.search(r"tmux -S (\S+)", text)[1]
+        os.kill(int(pid), signal.SIGUSR1)
+        eventually(lambda: subprocess.run(["tmux", "-S", socket, "has-session"], env=f.env,
+                                         capture_output=True).returncode, "Verified pane did not close")
+        print("OK: fresh and reused tmux panes survive early clean exits until a writer is verified")
     finally:
         os.close(master)
 
@@ -1194,17 +1234,28 @@ def main():
                  "herdr": herdr_handoff, "herdr-v1": lambda f: herdr_handoff(f, True),
                  "mixed": mixed_terminals, "nested": nested_herdr, "idle": idle_handoff, "failed-target": failed_target_launch, "rotation": login_rotation, "selected": selected_move, "rollback": rollback_stopped,
                  "handoff": exercise, "attach-failure": failed_attach, "upgrade": upgraded_executable,
-                 "guardian": guardian_handoff}
+                 "guardian": guardian_handoff, "detached-clean-exit": detached_clean_exit}
     parser.add_argument("--scenario", choices=scenarios, help="only run this isolated scenario")
     opts = parser.parse_args()
     if sys.platform != "linux":
         parser.error("Linux is required")
     binary = opts.binary.resolve(strict=True)
     native = opts.native_codex.absolute() if opts.native_codex else None
-    if native and (not native.is_file() or native.resolve().name == "xswap"):
-        parser.error("--native-codex needs the official executable, not the xswap launcher")
     if opts.herdr and not native:
         parser.error("--herdr needs --native-codex")
+    if native:
+        supported = ("herdr", "nested") if opts.herdr else ("handoff",)
+        if opts.scenario and opts.scenario not in supported:
+            parser.error("Supported native scenarios here are " + ", ".join(supported))
+        for option, path in (("--native-codex", native), ("--herdr", opts.herdr)):
+            if path is None:
+                continue
+            if Path("/tmp") in path.absolute().parents or Path("/tmp") in path.resolve().parents:
+                parser.error(f"{option} must be outside /tmp because the worker mounts a private /tmp")
+            if not path.is_file() or not os.access(path, os.X_OK):
+                parser.error(f"{option} requires an executable file")
+        if native.resolve().name == "xswap":
+            parser.error("--native-codex needs the official executable, not the xswap launcher")
     if opts.herdr and opts.scenario == "nested" and not opts.old_xswap:
         parser.error("the native nested test also requires --old-xswap")
     if opts.worker:
