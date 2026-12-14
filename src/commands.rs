@@ -21,7 +21,10 @@ struct AccountView {
     saved_home: std::path::PathBuf,
     managed: bool,
     share_history: bool,
+    // Keep isDefault for schema v1 consumers.
     is_default: bool,
+    is_main_login: bool,
+    is_launch_default: bool,
     login_status: &'static str,
     enabled: bool,
 }
@@ -52,6 +55,8 @@ fn view(store: &Store, account: &Account, live: Option<&Account>) -> AccountView
         saved_home: account.home.clone(),
         managed: effective.managed,
         share_history: effective.share_history,
+        is_main_login: live.is_some_and(|active| active.number == account.number),
+        is_launch_default: store.data.default == Some(account.number),
         is_default: live.is_some_and(|active| active.number == account.number),
         login_status,
         enabled: account.enabled,
@@ -71,13 +76,29 @@ fn human(account: &AccountView) {
         .or(account.email.as_deref())
         .unwrap_or("unnamed");
     println!(
-        "{} {}  {}  {}  {}{}",
+        "{} {}  {}  {}  {}{}{}{}",
         if account.is_default { "*" } else { " " },
         account.number,
         label.escape_default(),
         account.email.as_deref().unwrap_or("").escape_default(),
         account.login_status,
-        if account.enabled { "" } else { "  disabled" }
+        if account.is_main_login {
+            "  main login"
+        } else {
+            ""
+        },
+        if account.is_launch_default {
+            "  launch default"
+        } else {
+            ""
+        },
+        if account.enabled {
+            ""
+        } else if account.is_launch_default {
+            "  disabled (implicit launch blocked)"
+        } else {
+            "  disabled"
+        }
     );
 }
 

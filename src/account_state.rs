@@ -514,7 +514,7 @@ pub(crate) fn set_launch_default(store: &mut Store, selected: &Account) -> Resul
     store.data.default = Some(selected.number);
     store.save()?;
     Ok(format!(
-        "New launches default to slot {}. Existing sessions keep their login.",
+        "New launches default to slot {}. Main login and running sessions unchanged.",
         selected.number
     ))
 }

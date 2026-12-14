@@ -80,6 +80,7 @@ pub fn show_details(message: &str) -> io::Result<()> {
 
 pub enum Input {
     Refresh,
+    RosterChanged,
     Details,
     Reset(usize),
     Execute(Action),
@@ -488,6 +489,7 @@ pub fn choose(
     quotas: &mut Quotas,
     state: &mut State,
     notice: Option<&str>,
+    roster_changed: impl Fn() -> bool,
 ) -> Result<Option<Input>> {
     let mut out = io::BufWriter::new(io::stdout());
     if matches!(state.page, Page::Accounts(_)) {
@@ -502,6 +504,7 @@ pub fn choose(
         state.selected_slot = accounts.get(state.cursor).map(|a| a.number);
     }
     let mut pressed = None;
+    let mut checked = Instant::now();
     let mut reveal = state.page != Page::Watch;
     let mut clicks = PageClicks::default();
     loop {
@@ -600,6 +603,15 @@ pub fn choose(
             state.reload_error.as_deref(),
         )?;
         let input = loop {
+            // Never replace the choices underneath a pending action.
+            if matches!(state.page, Page::Menu | Page::Watch)
+                && checked.elapsed() >= Duration::from_secs(1)
+            {
+                checked = Instant::now();
+                if roster_changed() {
+                    return Ok(Some(Input::RosterChanged));
+                }
+            }
             if frame.countdown_changed() {
                 break None;
             }
