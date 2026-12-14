@@ -6,7 +6,7 @@ pub use reset::show_reset;
 #[cfg(target_os = "linux")]
 mod restart;
 #[cfg(target_os = "linux")]
-pub(crate) use restart::{confirm_restart, show_blocked};
+pub(crate) use restart::{confirm_restart, pick_session, show_blocked};
 
 use crate::{dashboard_usage::Quotas, store::Account};
 use anyhow::Result;
@@ -87,14 +87,23 @@ pub enum Input {
 
 /// The session-restart confirmation currently runs only on Linux.
 #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+#[derive(Clone, Copy)]
 pub struct RestartPrompt {
     pub tide: bool,
     pub opener: Option<(u16, u16)>,
 }
 
 pub enum Action {
-    Run { index: usize, restartable: bool },
-    Switch { index: usize, prompt: RestartPrompt },
+    Run {
+        index: usize,
+        restartable: bool,
+    },
+    Switch {
+        index: usize,
+        prompt: RestartPrompt,
+    },
+    #[cfg(target_os = "linux")]
+    MoveSession(usize, RestartPrompt),
     LaunchDefault(usize),
     Toggle(usize),
     Add,
@@ -354,10 +363,18 @@ impl State {
             Page::Theme => ("Theme", strings(&["Graphite", "Tide", "Back"])),
             // Account cards are rendered from the registry and quota report together.
             Page::Accounts(op) => (op.title(), Vec::new()),
-            Page::Confirm(Operation::Switch) => (
-                "Where should this account be used?",
-                strings(&["Cancel", GLOBAL_SWITCH, "New launches only"]),
-            ),
+            Page::Confirm(Operation::Switch) => ("Where should this account be used?", {
+                #[cfg(target_os = "linux")]
+                let choices = [
+                    "Cancel",
+                    GLOBAL_SWITCH,
+                    "New launches only",
+                    "Move a session...",
+                ];
+                #[cfg(not(target_os = "linux"))]
+                let choices = ["Cancel", GLOBAL_SWITCH, "New launches only"];
+                strings(&choices)
+            }),
             Page::Confirm(op) => {
                 let (title, confirm) = match op {
                     Operation::Toggle => ("Confirm account change", "Confirm change"),
@@ -458,6 +475,14 @@ impl State {
                     .iter()
                     .position(|a| Some(a.number) == self.selected_slot)?;
                 match op {
+                    #[cfg(target_os = "linux")]
+                    Operation::Switch if self.cursor == 3 => Action::MoveSession(
+                        i,
+                        RestartPrompt {
+                            tide: self.tide,
+                            opener,
+                        },
+                    ),
                     Operation::Switch if self.cursor == 2 => Action::LaunchDefault(i),
                     Operation::Switch => Action::Switch {
                         index: i,
@@ -531,6 +556,13 @@ pub fn choose(
                     frame.line(None, 2, layout::Ink::Muted, GLOBAL_SCOPE);
                     frame.space();
                     frame.line(None, 2, layout::Ink::Muted, FUTURE_SCOPE);
+                    #[cfg(target_os = "linux")]
+                    frame.line(
+                        None,
+                        2,
+                        layout::Ink::Muted,
+                        "Move a session keeps the main login and launch default unchanged.",
+                    );
                 }
             }
         }

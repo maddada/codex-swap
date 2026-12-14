@@ -47,15 +47,16 @@ int main(int argc, char **argv) {
     path_from_file("rollout.path", relative, sizeof(relative));
     if (!home || !isatty(0) || !isatty(1) || !isatty(2))
         return 2;
-    if (access("fail-resume", F_OK) == 0)
+    if (access("fail-resume", F_OK) == 0 || unlink("fail-once") == 0)
         return 17;
     if (access("keep-tool", F_OK) == 0)
         start_tool();
     if (unlink("ignore-first-term") == 0)
         signal(SIGTERM, ignore_first_term);
     if (access("untracked", F_OK) != 0) {
-        snprintf(path, sizeof(path), "%s/state_5.sqlite", home);
-        if (open(path, O_RDWR | O_CREAT, 0600) < 0)
+        const char *sqlite = getenv("CODEX_SQLITE_HOME");
+        snprintf(path, sizeof(path), "%s/state_5.sqlite", sqlite ? sqlite : home);
+        if (access("idle", F_OK) != 0 && open(path, O_RDWR | O_CREAT, 0600) < 0)
             fail("sqlite state");
         snprintf(path, sizeof(path), "%s/%s", home, relative);
         if (open(path, O_WRONLY | O_APPEND) < 0)
@@ -64,6 +65,15 @@ int main(int argc, char **argv) {
         int lock = open(path, O_RDWR | O_CREAT, 0600);
         if (lock < 0 || flock(lock, LOCK_EX | LOCK_NB) < 0)
             fail("thread writer lease");
+    }
+    if (access("secondary.path", F_OK) == 0) {
+        path_from_file("secondary.lock", path, sizeof(path));
+        int writer = open(path, O_RDWR | O_CREAT, 0600);
+        if (writer < 0 || flock(writer, LOCK_EX | LOCK_NB) < 0)
+            fail("second writer");
+        path_from_file("secondary.path", path, sizeof(path));
+        if (open(path, O_WRONLY | O_APPEND) < 0)
+            fail("second log");
     }
     int resume = access("started", F_OK) == 0;
     FILE *report = fopen(resume ? "resumed.tmp" : "started.tmp", "w");

@@ -563,7 +563,7 @@ pub fn select_global_in_store(
         }
     );
     if restart_requested && !cfg!(target_os = "linux") {
-        bail!("automatic restart requires Linux and tmux");
+        bail!("automatic restart requires Linux");
     }
     launch::validate_file_store(&store.data.main_home)?;
     let live = store.live_account()?;
@@ -609,7 +609,8 @@ pub fn select_global_in_store(
         .is_some_and(|account| account.number == selected.number);
     // A different saved home can have live sessions even when the main login
     // already matches the destination. An explicit handoff must inspect them.
-    if same_login && !restart_requested && prompt.is_none() {
+    let keep_main = same_login && !store.own_home_is_newer(&selected);
+    if keep_main && !restart_requested && prompt.is_none() {
         store.data.default = default;
         store.save()?;
         return Ok(None);
@@ -661,7 +662,7 @@ pub fn select_global_in_store(
     } else {
         stop
     };
-    if same_login {
+    if keep_main {
         store.data.default = default;
         store.save()?;
     } else {
@@ -692,7 +693,14 @@ pub(crate) fn install_global(
     let mut transaction = Transaction::new();
     let result = (|| {
         migrate_original(&mut store, &mut transaction)?;
-        if auth::identity(&store.data.main_home)?.is_some() {
+        // Re-evaluate freshness under the exclusive leases. Capturing a stale
+        // main login would overwrite a newer rotation in the saved home.
+        if auth::identity(&store.data.main_home)?.is_some()
+            && !store
+                .live_account()?
+                .as_ref()
+                .is_some_and(|a| store.own_home_is_newer(a))
+        {
             let main = store.data.main_home.clone();
             capture(&mut store, &mut transaction, &main, None, None, false)?;
         }

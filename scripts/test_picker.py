@@ -834,6 +834,16 @@ class Dashboard(Accounts):
                 self.assertEqual(self.exitcode, 0, self.output)
                 self.assertEqual(before, self.saved.read_bytes())
 
+    @unittest.skipUnless(sys.platform.startswith("linux"), "Linux session discovery")
+    def test_sessions_handles_closed_reader(self):
+        reader, writer = os.pipe()
+        os.close(reader)
+        with os.fdopen(writer, "wb") as pipe:
+            result = subprocess.run([BINARY, "sessions"], env=self.env,
+                                    stdout=pipe, stderr=subprocess.PIPE, timeout=5)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertNotIn(b"panicked", result.stderr)
+
     def test_switch_rechecks_global_login(self):
         registry = self.saved.read_bytes()
         main_auth = Path(self.env["CODEX_HOME"], "auth.json")

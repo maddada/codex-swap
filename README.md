@@ -2,7 +2,7 @@
 
 A CLI for running Codex under different ChatGPT accounts, with usage reporting, directory mappings, portable account backups and optional shared conversation history. Inspired by the `cswap run` workflow from [claude-swap](https://github.com/realiti4/claude-swap), using the permanent account-directory approach from [swapdex](https://github.com/youdie006/swapdex).
 
-Save your current Codex login with `xswap add`, then use `xswap switch` to change the login used by a plain `codex` command. Saved accounts have private credential snapshots. The globally active account uses the main Codex home; explicit launches of other accounts use their separate homes. Codex owns token refresh.
+Save your current Codex login with `xswap add`, then use `xswap switch` to change the login used by a plain `codex` command. Saved accounts have private credential snapshots. The globally active account normally uses the main Codex home. If both copies have valid refresh times and the saved login for that same owner is newer, xswap uses the newer copy. Codex owns token refresh.
 
 ## Install
 
@@ -216,9 +216,22 @@ xswap --status --json          # cswap-compatible spelling
 xswap --switch-to 1            # cswap-compatible spelling
 ```
 
-`switch` saves the latest outgoing main-home credentials before restoring the selected account into the main home’s regular `auth.json`. It also sets the saved default for future `xswap run` launches. Self-switching keeps the live credentials, including refreshes Codex has already performed. The command does not create an auth symlink or refresh tokens itself.
+`switch` saves the latest outgoing main-home credentials before restoring the selected account into the main home’s regular `auth.json`. It also sets the saved default for future `xswap run` launches. When the saved login for the same owner has a newer last_refresh, switching preserves it and switching back restores it. Otherwise the main login takes precedence. The command does not create an auth symlink or refresh tokens itself.
 
 Existing Codex processes cache authentication. Before replacing the global login, xswap checks for all running Codex processes owned by your user, including independent launches and other account homes. On Linux an interactive switch offers to restart eligible sessions. To close all blocking Codex processes without resuming them, pass `--stop-codex`. This option skips the interactive prompt. Keep new Codex launches closed until the switch finishes, since external programs do not share xswap’s registry lock.
+
+### Move individual sessions on Linux
+
+Open **Switch account**, choose the destination, then **Move a session...**. Pick a verified terminal and review its UUID and project before choosing **Restart & resume**. The other sessions, main login and launch default stay unchanged. The destination must already use shared history. The equivalent CLI accepts repeated `--pid` options.
+
+```sh
+xswap sessions
+xswap sessions --to work --pid 1234 --pid 5678  # substitute verified Codex PIDs
+```
+
+Use a separate terminal. A move interrupts the selected turns and reopens each saved conversation at the destination shown by `xswap sessions`. Unsent input and active tools cannot be restored. Inaccessible processes and unverified writers are listed separately. If a supervised client closes its SQLite handles while idle, xswap checks its shared state index in read-only mode. The active CLI record must match the locked conversation, project and open log. Missing or ambiguous records block the move. Only a uniquely identified CLI thread may resume. A matching internal guardian is recognized by its source, parent, session ID and writer lock. Its own work is not replayed.
+
+A full restart requires every session to qualify. With `--restart-sessions`, a failed preflight leaves the processes running. A plain interactive `switch` can still ask to end all running sessions. The explicit `--stop-codex` option closes processes without resuming them. When a handoff fails after stopping a session, xswap attempts to restore its original account in the original terminal or reserved recovery window if the login, shared history and writer are still verifiable. It never replaces a live pane. Check the private recovery file for per-session progress and use the printed recovery instructions if necessary. After a global login has committed, restoring one failed writer leaves the new global login and successful writers in place.
 
 ### Restart the verified sessions under the new login (Linux)
 
@@ -233,11 +246,22 @@ xswap switch work --restart-sessions
 
 An ordinary interactive switch, including the dashboard’s **Switch account** action, also offers a restart when all sessions qualify. When some sessions do not qualify, `xswap switch` asks to end Codex as it always did; `--restart-sessions` reports the blocking sessions instead. The prompt lists process IDs, conversation UUIDs and working directories. Finish any active command and save work before confirming. A restart interrupts the current turn and opens each saved conversation at its last persisted point. Running tools and unsent messages must be handled in the resumed session.
 
-Restart requires Linux, tmux and an interactive Codex session with a saved thread in the shared history. Use `--restartable` for launches from a shell. The optional user-level launcher also supervises plain interactive `codex` and `codex resume UUID` on Linux when the account already uses shared history. Dedicated terminal session leaders can also qualify. Before stopping the group, xswap verifies each process’s terminal, session writer lock, open transcript and shared state. Background services, private histories, unsupported launch options and unsaved threads can block the restart. If a process cannot be verified, the dashboard lists the blocking PIDs, their terminals when available, and the reasons. Choose **Back** to finish those sessions and retry, or **New launches only** to apply the selected account to future sessions while the group keeps running. `XSWAP_STOP_CODEX=never` also refuses a restart while Codex is running.
+Restart requires Linux and an interactive Codex session with a saved thread in the shared history. Use `--restartable` to opt an account into shared history. For accounts already using shared history, xswap supervises plain interactive launches and `resume UUID` through both `xswap run` and the optional `codex` launcher. These sessions run with `--no-daemon`. Dedicated terminal session leaders can also qualify. Before stopping the group, xswap verifies each process’s terminal, session writer lock, open transcript and shared state. Background services, private histories, unsupported launch options and unsaved threads can block the restart. If a process cannot be verified, the dashboard lists the blocking PIDs, their terminals when available, and the reasons. Choose **Back** to finish those sessions and retry, or **New launches only** to apply the selected account to future sessions while the group keeps running. `XSWAP_STOP_CODEX=never` also refuses a restart while Codex is running.
 
 macOS and Windows retain the existing process guard and manual resume flow.
 
-Each conversation resumes in its own tmux window with the selected account, its original UUID and project directory. A terminal launched with `--restartable` reconnects to its own window automatically. For a directly launched, eligible terminal, use the printed tmux attach command. Further switches reuse these windows and keep their clients attached. xswap checks each resumed writer and the original managed terminal connection separately. Each resumed project keeps its own tool search path and supported Python, Conda, Node, Rust, Go, Java and Ruby environment settings. Sessions started with an older xswap that predates the supervisor protocol need one manual restart to opt in. Before stopping the first process, xswap prints the path to a private recovery file containing the session IDs and directories. If a switch or launch fails, run `xswap status` to check the active account and use the printed command to inspect the windows.
+#### Where each conversation resumes
+
+The final column of `xswap sessions` and the confirmation dialog show the recovery destination for each PID.
+
+- **Original terminal** retains the same PTY, foreground job, working directory and launch environment. The supervisor uses that project's original Codex entry point, even when the switch runs from a different npm installation, Python environment or shell. A user-created tmux pane stays in its existing session. A fresh supervised launch has no tmux dependency.
+- **Original Herdr pane** also keeps the original Herdr workspace, tab and pane. After matching the resumed writer to the pane's foreground PID, xswap reports the UUID through Herdr's local session API. Herdr determines busy and idle status.
+- **Earlier supervisors** may need tmux with `detach-client -E` for the first move. For an older private xswap window, xswap can return control to a uniquely verified original client. Detach additional viewers first.
+- **tmux, supported settings only** applies to eligible standalone terminal leaders without a supervisor and private recovery windows without an original client. These use a private tmux window and the printed attach command. A per-window local connection transfers [supported project settings](src/restart/detached.rs) such as PATH, virtual environments, Conda, toolchain paths, CUDA visibility, locale, proxy settings and SSH agent sockets. Project-specific variables outside this list require a supervised launch. The switching shell's environment stays out of the private server.
+
+The Codex PID changes on each restart. The UUID stays the same. xswap sets the selected account home and shared SQLite location, and removes shell authentication overrides. It checks the entry point before stopping Codex and compares the resumed environment in memory. For older launches with no recorded wrapper, it checks explicit overrides and the original npm package or native image. An unavailable executable blocks the move. A tracking or environment warning after writer verification leaves that writer running. It is safe to inspect the warning without launching another copy of the thread.
+
+Launches predating the supervisor protocol need one manual restart to opt in. Before stopping the first process, xswap prints a private recovery file containing the session IDs and directories. If a move fails, run `xswap status` and `xswap sessions`. For a conversation with no live writer, open its saved project and run `xswap run ACCOUNT --restartable -- resume UUID` with the intended account and recorded UUID.
 
 On Windows, the Codex desktop app must also exit completely before a global switch. Recent Microsoft Store builds run as `ChatGPT.exe` inside the `OpenAI.Codex` package; xswap checks that package path to distinguish Codex from the separate ChatGPT app. Run the switch from an external PowerShell window, then reopen Codex desktop and start new CLI sessions:
 

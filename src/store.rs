@@ -357,7 +357,7 @@ impl Store {
         effective
     }
 
-    fn own_home_is_newer(&self, account: &Account) -> bool {
+    pub(crate) fn own_home_is_newer(&self, account: &Account) -> bool {
         if account.home == self.data.main_home {
             return false;
         }

@@ -32,13 +32,6 @@ exit 79
 const START: &str = r#"
 {
     IFS= read -r -d '' directory || exit 125
-    while IFS= read -r -d '' setting && [[ -n "$setting" ]]; do
-        if [[ "$setting" == *=* ]]; then
-            export -- "$setting" || exit 125
-        else
-            unset -- "$setting" || exit 125
-        fi
-    done
     args=()
     while IFS= read -r -d '' arg; do args+=("$arg"); done
 } < "$1"
@@ -53,7 +46,6 @@ struct Pane {
     id: String,
     socket: PathBuf,
     cwd: PathBuf,
-    environment: Vec<OsString>,
     state: PaneState,
     // A reuse is allowed only for the existing top-level writer of a window
     // created by this module. Never replace a live process with respawn -k.
@@ -104,44 +96,6 @@ pub(super) fn validate_socket(socket: &Path) -> Result<()> {
     Ok(())
 }
 
-/// Preserve tool discovery independently for each project. Never copy the
-/// full Codex environment or a credential from the previous account. Absent
-/// settings must also stay absent when the switching shell has a venv active.
-fn project_environment(environ: &[u8]) -> Vec<OsString> {
-    const KEYS: &[&str] = &[
-        "PATH",
-        "VIRTUAL_ENV",
-        "VIRTUAL_ENV_PROMPT",
-        "CONDA_PREFIX",
-        "CONDA_DEFAULT_ENV",
-        "CONDA_SHLVL",
-        "PYTHONHOME",
-        "PYTHONPATH",
-        "PYENV_ROOT",
-        "PYENV_VERSION",
-        "GOPATH",
-        "GOROOT",
-        "CARGO_HOME",
-        "RUSTUP_HOME",
-        "JAVA_HOME",
-        "NODE_PATH",
-        "NVM_BIN",
-        "NVM_DIR",
-        "GEM_HOME",
-        "GEM_PATH",
-    ];
-    KEYS.iter()
-        .map(|&key| {
-            let prefix = format!("{key}=");
-            environ
-                .split(|b| *b == 0)
-                .find(|pair| pair.starts_with(prefix.as_bytes()))
-                .map(|pair| OsStr::from_bytes(pair).to_owned())
-                .unwrap_or_else(|| OsString::from(key))
-        })
-        .collect()
-}
-
 impl Terminals {
     pub(super) fn reserve(root: &Path, entries: &[(&str, &Path, u32)]) -> Result<Self> {
         ensure!(!entries.is_empty(), "no resume windows to reserve");
@@ -178,17 +132,11 @@ impl Terminals {
                 fs::read(format!("/proc/{pid}/environ"))
                     .context("inspect Codex terminal environment")?
             };
-            let environment = if cfg!(test) && pid == 0 {
-                Vec::new()
-            } else {
-                project_environment(&environ)
-            };
             if let Some((socket, id, owner)) = Self::managed_endpoint(root, pid, uuid, &environ)? {
                 terminals.panes.push(Pane {
                     id,
                     socket,
                     cwd: cwd.to_owned(),
-                    environment,
                     state: PaneState::Reserved,
                     original: Some((owner, uuid.to_owned())),
                     retain_on_exit: false,
@@ -245,7 +193,6 @@ impl Terminals {
                 id: pane,
                 socket: terminals.socket.clone(),
                 cwd: cwd.to_owned(),
-                environment,
                 state: PaneState::Reserved,
                 original: None,
                 retain_on_exit: false,
@@ -256,20 +203,17 @@ impl Terminals {
     }
 
     fn tmux(socket: &Path) -> Command {
-        let mut cmd = Command::new("tmux");
-        cmd.arg("-S").arg(socket).stdin(Stdio::null());
-        for key in [
-            "TMUX",
-            "TMUX_PANE",
-            "XSWAP_RESUMED_PANE",
-            "OPENAI_API_KEY",
-            "CODEX_API_KEY",
-            "CODEX_ACCESS_TOKEN",
-            "OPENAI_ACCESS_TOKEN",
-            "CODEX_SQLITE_HOME",
-        ] {
-            cmd.env_remove(key);
-        }
+        // A dedicated server must never retain the switching process's
+        // environment. Each Codex writer receives its own context over IPC.
+        let tmux = super::executable(OsStr::new("tmux")).unwrap_or_else(|_| "tmux".into());
+        let mut cmd = Command::new(tmux);
+        cmd.arg("-S")
+            .arg(socket)
+            .stdin(Stdio::null())
+            .env_clear()
+            .env("PATH", "/usr/bin:/bin")
+            .env("LANG", "C.UTF-8")
+            .env("SHELL", "/bin/sh");
         cmd
     }
 
@@ -404,6 +348,10 @@ impl Terminals {
             "xswap",
         ]);
         let empty = read_window(create, "reserve the original terminal's tmux session")?;
+        Self::checked(
+            Self::tmux(&window.socket).args(["set-option", "-t", &session, "status", "off"]),
+            "hide the private single-window status bar",
+        )?;
         // Link the original window (same pane, same writer) then discard only
         // the newly-created session's disposable bootstrap window.
         Self::checked(
@@ -464,45 +412,145 @@ impl Terminals {
             .context("resume process exited or its terminal is unavailable")
     }
 
-    fn client_attached(&self, i: usize, pid: u32, tty: &Path, session: &str) -> Result<bool> {
-        let pane = self.panes.get(i).context("unknown resume terminal")?;
+    fn clients(socket: &Path, pane: &str) -> Result<Vec<String>> {
         let clients = Self::checked(
-            Self::tmux(&pane.socket).args([
+            Self::tmux(socket).args([
                 "list-clients",
                 "-F",
                 "#{client_pid}|#{client_tty}|#{session_name}|#{pane_id}",
             ]),
             "confirm original terminal connection",
         )?;
-        let expected = format!("{pid}|{}|{session}|{}", tty.display(), pane.id);
         Ok(std::str::from_utf8(&clients.stdout)?
             .lines()
-            .any(|s| s == expected))
+            .filter_map(|row| row.strip_suffix(&format!("|{pane}")).map(str::to_owned))
+            .collect())
     }
 
-    pub(super) fn verify_clients<'a>(
-        &self,
-        clients: impl Iterator<Item = (usize, u32, &'a super::Session, &'a str)>,
-        slot: u32,
-    ) -> Result<()> {
-        let mut pending: Vec<_> = clients.collect();
-        let deadline = Instant::now() + Duration::from_secs(3);
-        while !pending.is_empty() && Instant::now() < deadline {
-            pending.retain(|(i, pid, s, target)| {
-                !self
-                    .client_attached(*i, *pid, &s.tty, target)
-                    .unwrap_or(false)
-            });
-            if !pending.is_empty() {
-                std::thread::sleep(Duration::from_millis(100));
+    fn client_attached(&self, i: usize, pid: u32, tty: &Path, session: &str) -> Result<bool> {
+        let pane = self.panes.get(i).context("unknown resume terminal")?;
+        let expected = format!("{pid}|{}|{session}", tty.display());
+        Ok(Self::clients(&pane.socket, &pane.id)?.contains(&expected))
+    }
+
+    /// A previous xswap may already have placed the writer behind tmux.
+    /// Only the exact original client can identify the outer terminal.
+    /// Its inner environment may belong to the shell that initiated the move.
+    pub(super) fn original_client(
+        root: &Path,
+        session: &super::Session,
+        env: &[u8],
+    ) -> Result<Option<super::in_place::Target>> {
+        let Some((socket, pane, _)) =
+            Self::managed_endpoint(root, session.pid, &session.uuid, env)?
+        else {
+            return Ok(None);
+        };
+        let clients = Self::clients(&socket, &pane)?;
+        for row in &clients {
+            let fields: Vec<_> = row.split('|').collect();
+            let [pid, tty, name] = fields.as_slice() else {
+                continue;
+            };
+            if name
+                .strip_prefix("xswap-original-")
+                .is_none_or(|n| n.parse::<usize>().is_err())
+            {
+                continue;
             }
+            let pid = pid.parse::<u32>()?;
+            let proc = PathBuf::from(format!("/proc/{pid}"));
+            let herdr = super::in_place::herdr(&fs::read(proc.join("environ"))?).is_some();
+            ensure!(
+                clients.len() == 1,
+                "multiple viewers of this conversation; detach extra tmux clients first"
+            );
+            let argv = fs::read(proc.join("cmdline"))?;
+            let mut args = argv.split(|b| *b == 0).map(OsStr::from_bytes);
+            let bin = Path::new(args.next().context("missing tmux executable")?);
+            let actual = fs::metadata(proc.join("exe"))?;
+            let expected = fs::metadata(bin)?;
+            ensure!(
+                bin.is_absolute()
+                    && bin.file_name() == Some(OsStr::new("tmux"))
+                    && (actual.dev(), actual.ino()) == (expected.dev(), expected.ino())
+                    && args.eq([
+                        OsStr::new("-S"),
+                        socket.as_os_str(),
+                        OsStr::new("attach-session"),
+                        OsStr::new("-t"),
+                        OsStr::new(name),
+                        OsStr::new("")
+                    ])
+                    && fs::read_link(proc.join("fd/0"))? == Path::new(tty),
+                "could not verify xswap's original tmux client"
+            );
+            return Ok(Some(super::in_place::Target {
+                pid,
+                tty: PathBuf::from(tty),
+                client: Some((*name).to_owned()),
+                herdr,
+            }));
         }
-        let missing: Vec<_> = pending.iter().map(|(_, _, s, _)| s.uuid.as_str()).collect();
+        Ok(None)
+    }
+
+    pub(super) fn prepare_bridge(&mut self) -> Result<()> {
+        let pane = &mut self.panes[0];
+        let output = Self::checked(
+            Self::tmux(&pane.socket).args(["list-commands", "detach-client"]),
+            "check legacy terminal support",
+        )?;
         ensure!(
-            missing.is_empty(),
-            "Sessions resumed on slot {slot}, but original terminal connection was not confirmed for {}; attach manually",
-            missing.join(", ")
+            std::str::from_utf8(&output.stdout)?.contains("-E "),
+            "this older launcher needs tmux detach-client -E for the first move"
         );
+        if pane.original.is_some() {
+            Self::retain_window(pane, true)?;
+            pane.retain_on_exit = true;
+        }
+        Ok(())
+    }
+
+    pub(super) fn replace_client(
+        &self,
+        pid: u32,
+        tty: &Path,
+        session: &str,
+        command: &str,
+    ) -> Result<()> {
+        let until = Instant::now() + Duration::from_secs(4);
+        while !self.client_attached(0, pid, tty, session)? {
+            ensure!(
+                Instant::now() < until,
+                "the original terminal did not attach"
+            );
+            std::thread::sleep(Duration::from_millis(25));
+        }
+        let pane = &self.panes[0];
+        while !Self::state(&pane.socket, &pane.id)?.starts_with("1:") {
+            ensure!(Instant::now() < until, "previous tmux writer still live");
+            std::thread::sleep(Duration::from_millis(25));
+        }
+        let expected = format!("{pid}|{}|{session}", tty.display());
+        ensure!(
+            Self::clients(&pane.socket, &pane.id)? == [expected],
+            "the original client changed"
+        );
+        Self::checked(
+            Self::tmux(&pane.socket)
+                .args(["detach-client", "-t"])
+                .arg(tty)
+                .args(["-E", command]),
+            "return control to the original terminal",
+        )?;
+        if pane.original.is_some() {
+            // Retire only this dead window. A live replacement is never killed.
+            let _ = Self::retain_window(pane, false);
+            let _ = Self::tmux(&pane.socket)
+                .args(["respawn-pane", "-t", &pane.id, "--", "/bin/true"])
+                .output();
+        }
         Ok(())
     }
 
@@ -571,8 +619,6 @@ impl Terminals {
         }
         let record = self.record(i);
         let mut values = vec![window.cwd.as_os_str()];
-        values.extend(window.environment.iter().map(OsString::as_os_str));
-        values.push(OsStr::new(""));
         values.push(program.as_os_str());
         values.extend(args.iter().map(|s| s.as_os_str()));
         Self::write_args(&record, &values)?;
@@ -584,6 +630,25 @@ impl Terminals {
         }
         self.panes[i].state = PaneState::Staged;
         Ok(())
+    }
+
+    /// Never replace a live pane, even after a writer verification timeout.
+    pub(super) fn recover(&mut self, i: usize, program: &Path, args: &[OsString]) -> Result<()> {
+        let pane = &self.panes[i];
+        ensure!(
+            Self::state(&pane.socket, &pane.id)?.starts_with("1:"),
+            "pane still live; refusing a duplicate launch"
+        );
+        let record = self.record(i);
+        if record.try_exists()? {
+            fs::remove_file(&record)?;
+        }
+        let mut values = vec![pane.cwd.as_os_str()];
+        values.push(program.as_os_str());
+        values.extend(args.iter().map(OsString::as_os_str));
+        Self::write_args(&record, &values)?;
+        self.panes[i].state = PaneState::Staged;
+        self.spawn_staged(i)
     }
 
     /// Successful dispatch means tmux accepted the prepared command in its
@@ -610,6 +675,12 @@ impl Terminals {
                 "reserved terminal {pane} has changed"
             );
         }
+        self.spawn_staged(i)
+    }
+
+    fn spawn_staged(&mut self, i: usize) -> Result<()> {
+        let window = &self.panes[i];
+        let pane = &window.id;
         // No -k: if anyone reactivates this pane between checking and spawning,
         // tmux refuses to replace that live process.
         Self::checked(
@@ -677,7 +748,7 @@ mod tests {
         let probe = cwd.join("test command;'\n");
         fs::write(
             &probe,
-            "#!/bin/sh\n[ \"$VIRTUAL_ENV\" = \"venv 'one'=two\" ] && [ -z \"${CONDA_PREFIX+x}\" ] || exit 7\nprintf '%s\\0' \"$PWD\" \"$@\" > observed\n",
+            "#!/bin/sh\nprintf '%s\\0' \"$PWD\" \"$@\" > observed\n",
         )?;
         fs::set_permissions(&probe, fs::Permissions::from_mode(0o700))?;
         let record = root.path().join("args");
@@ -687,19 +758,10 @@ mod tests {
             OsString::from(";"),
             OsString::from_vec(vec![0xff]),
         ];
-        let env = project_environment(b"VIRTUAL_ENV=venv 'one'=two\0OPENAI_API_KEY=test\0");
-        assert!(env.contains(&"CONDA_PREFIX".into()));
-        assert!(
-            !env.iter()
-                .any(|e| e.as_encoded_bytes().starts_with(b"OPENAI"))
-        );
-        let mut args = vec![cwd.as_os_str()];
-        args.extend(env.iter().map(OsString::as_os_str));
-        args.extend([OsStr::new(""), probe.as_os_str()]);
+        let mut args = vec![cwd.as_os_str(), probe.as_os_str()];
         args.extend(values.iter().map(OsString::as_os_str));
         Terminals::write_args(&record, &args)?;
         let status = Command::new("/bin/bash")
-            .env("CONDA_PREFIX", "switcher-only")
             .args(["-p", "-c", START, "xswap"])
             .arg(&record)
             .status()?;
