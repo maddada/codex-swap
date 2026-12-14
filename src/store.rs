@@ -78,6 +78,10 @@ pub struct Store {
 
 impl Store {
     pub fn open(cli: &Cli) -> Result<Self> {
+        Self::open_with_wait(cli, true)
+    }
+
+    pub(crate) fn open_with_wait(cli: &Cli, wait: bool) -> Result<Self> {
         let user_home = fsutil::user_home()?;
         let root = match &cli.data_dir {
             Some(root) => root.clone(),
@@ -86,7 +90,7 @@ impl Store {
         // Validate before canonicalizing so a planted store-root symlink is refused.
         fsutil::private_dir(&root)?;
         let root = root.canonicalize()?;
-        let lock = fsutil::lock(&root.join("registry.lock"), true, true)?;
+        let lock = fsutil::lock(&root.join("registry.lock"), true, wait)?;
         crate::maintenance::recover_interrupted_purge(&root)?;
         let saved = fsutil::optional_bytes(&root.join("accounts.json"))?;
         let mut data = if let Some(bytes) = saved {

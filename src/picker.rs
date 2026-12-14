@@ -88,7 +88,37 @@ pub fn interactive_terminal() -> bool {
         && std::io::stderr().is_terminal()
 }
 
+fn modified(path: &Path) -> Option<std::time::SystemTime> {
+    path.metadata().ok()?.modified().ok()
+}
+
+// Two in-place writes can share the same timestamp on coarse filesystems.
+// Keep only a short-lived digest, never the credential bytes themselves.
+type Version = (Option<std::time::SystemTime>, Option<[u8; 32]>);
+
+fn version(path: &Path) -> Version {
+    use sha2::{Digest, Sha256};
+    use std::io::Read;
+    let digest = (|| {
+        crate::fsutil::regular(path).ok()?;
+        let mut options = std::fs::OpenOptions::new();
+        options.read(true);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::OpenOptionsExt;
+            options.custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK);
+        }
+        let file = options.open(path).ok()?;
+        let mut hash = Sha256::new();
+        std::io::copy(&mut file.take(1024 * 1024), &mut hash).ok()?;
+        Some(hash.finalize().into())
+    })();
+    (modified(path), digest)
+}
+
 struct DashboardAccounts {
+    files: [PathBuf; 2],
+    timestamps: [Version; 2],
     accounts: Vec<Account>,
     main_home: PathBuf,
     main_login: Result<Option<Identity>>,
@@ -98,8 +128,16 @@ struct DashboardAccounts {
 
 impl DashboardAccounts {
     fn load(cli: &Cli) -> Result<Self> {
-        let store = Store::open(cli)?;
+        Ok(Self::from_store(Store::open(cli)?))
+    }
+
+    fn from_store(store: Store) -> Self {
         let main_home = store.data.main_home.clone();
+        let files = [
+            store.root.join("accounts.json"),
+            main_home.join("auth.json"),
+        ];
+        let timestamps = files.each_ref().map(|path| version(path));
         let main_login = auth::identity(&main_home);
         let global = main_login
             .as_ref()
@@ -109,13 +147,15 @@ impl DashboardAccounts {
             .map(|a| a.number);
         let mut accounts = store.data.accounts;
         accounts.sort_by_key(|a| a.number);
-        Ok(Self {
+        Self {
+            files,
+            timestamps,
             accounts,
             main_home,
             main_login,
             global,
             default: store.data.default,
-        })
+        }
     }
 
     fn check_global(&self, store: &Store) -> Result<()> {
@@ -227,6 +267,16 @@ pub fn dashboard(cli: &Cli, snapshot: Option<&Path>) -> Result<()> {
     let mut roster = DashboardAccounts::load(cli)?;
     let mut quotas = Quotas::new(cli, &roster.accounts, snapshot)?;
     let mut state = dashboard::State::default();
+    let mut loaded_at = chrono::Utc::now();
+    let mut snapshot_time = snapshot.and_then(modified);
+    let mut failed = None;
+    let stale = |at: chrono::DateTime<chrono::Utc>, error: &anyhow::Error| {
+        format!(
+            "Stale as of {}. Press R to retry. {error:#}",
+            at.with_timezone(&chrono_tz::America::Los_Angeles)
+                .format("%H:%M:%S %Z")
+        )
+    };
     let mut notice = None;
     let mut screen = dashboard::Screen::open()?;
     while let Some(input) = dashboard::choose(
@@ -236,7 +286,21 @@ pub fn dashboard(cli: &Cli, snapshot: Option<&Path>) -> Result<()> {
         &mut quotas,
         &mut state,
         notice.as_deref(),
+        || {
+            let current = (
+                roster.files.each_ref().map(|path| version(path)),
+                snapshot.and_then(modified),
+            );
+            if let Some((bad, since)) = failed {
+                current != bad
+                    || std::time::Instant::now().duration_since(since)
+                        >= std::time::Duration::from_secs(30)
+            } else {
+                current != (roster.timestamps, snapshot_time)
+            }
+        },
     )? {
+        let automatic = matches!(input, dashboard::Input::RosterChanged);
         let refresh = match input {
             dashboard::Input::Reset(index) => {
                 quotas.suspend();
@@ -258,6 +322,7 @@ pub fn dashboard(cli: &Cli, snapshot: Option<&Path>) -> Result<()> {
                 }
                 false
             }
+            dashboard::Input::RosterChanged => false,
             dashboard::Input::Refresh => {
                 notice = None;
                 true
@@ -273,24 +338,35 @@ pub fn dashboard(cli: &Cli, snapshot: Option<&Path>) -> Result<()> {
                 false
             }
         };
-        let next = match DashboardAccounts::load(cli) {
+        let attempted = (
+            roster.files.each_ref().map(|path| version(path)),
+            snapshot.and_then(modified),
+        );
+        let loaded = Store::open_with_wait(cli, !automatic).map(DashboardAccounts::from_store);
+        let next = match loaded {
             Ok(next) => next,
+            Err(error) if automatic && crate::fsutil::contended(&error) => continue,
             Err(error) => {
-                state.reload_error = Some(format!("Refresh failed. Press R to retry. {error:#}"));
+                failed = Some((attempted, std::time::Instant::now()));
+                state.reload_error = Some(stale(loaded_at, &error));
                 continue;
             }
         };
         state.reload_error = None;
+        if automatic && (next.global != roster.global || next.default != roster.default) {
+            notice = None;
+        }
         if next.accounts != roster.accounts
             || next.global != roster.global
             || next.main_home != roster.main_home
+            || (snapshot.is_some() && (refresh || attempted.1 != snapshot_time || failed.is_some()))
         {
             // Replace the roster, its readings and its selection together.
             let next_quotas = match Quotas::new(cli, &next.accounts, snapshot) {
                 Ok(next) => next,
                 Err(error) => {
-                    state.reload_error =
-                        Some(format!("Refresh failed. Press R to retry. {error:#}"));
+                    failed = Some((attempted, std::time::Instant::now()));
+                    state.reload_error = Some(stale(loaded_at, &error));
                     continue;
                 }
             };
@@ -312,6 +388,9 @@ pub fn dashboard(cli: &Cli, snapshot: Option<&Path>) -> Result<()> {
         } else if refresh {
             quotas.reload();
         }
+        failed = None;
+        snapshot_time = attempted.1;
+        loaded_at = chrono::Utc::now();
         roster = next;
     }
     screen.restore()?;

@@ -464,33 +464,27 @@ impl Frame {
             .alias
             .as_deref()
             .filter(|alias| email.is_some() && Some(*alias) != email);
-        let separate_default = default.is_some() && global != default;
+        let (status_ink, status) = match (global == Some(a.number), default == Some(a.number)) {
+            (true, true) => (Ink::Accent, Some("   ● main + default")),
+            (false, true) => (Ink::Accent, Some("   ● launch default")),
+            (true, false) => (Ink::Muted, Some("   main login")),
+            (false, false) => (Ink::Muted, None),
+        };
         for (ink, raw) in [
             (Ink::Muted, alias.map(|s| format!("  [{}]", label(s)))),
             (Ink::Muted, plan.map(|s| format!("  · {}", label(s)))),
+            (status_ink, status.map(str::to_owned)),
             (
-                Ink::Accent,
-                (Some(a.number) == global).then(|| {
-                    if separate_default {
-                        "   ● main login"
+                Ink::Warn,
+                (!a.enabled).then(|| {
+                    if default == Some(a.number) {
+                        "   disabled (implicit launch blocked)"
                     } else {
-                        "   ● active"
+                        "   disabled"
                     }
                     .to_owned()
                 }),
             ),
-            (
-                Ink::Muted,
-                (Some(a.number) == default).then(|| {
-                    if separate_default {
-                        "   launch default"
-                    } else {
-                        "   default"
-                    }
-                    .to_owned()
-                }),
-            ),
-            (Ink::Warn, (!a.enabled).then(|| "   disabled".to_owned())),
             (
                 Ink::Warn,
                 (!id.is_some_and(|i| i.has_owner()))
