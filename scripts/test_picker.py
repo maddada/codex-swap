@@ -743,11 +743,45 @@ class Dashboard(Accounts):
             t.click("New launches only")
             t.wait("New launches default to slot 2")
             t.wait("main login")
-            t.wait("launch default")
+            t.wait("● launch default")
             self.assertEqual(json.loads(self.saved.read_text())["default"], 2)
             t.click("Quit")
         self.assertEqual(self.exitcode, 0, self.output)
         self.assertEqual(main_auth.read_bytes(), credentials)
+
+    def test_external_switch_updates_idle_dashboard(self):
+        with self.screen() as t:
+            registry = json.loads(self.saved.read_text())
+            registry["default"] = 2
+            self.saved.write_text(json.dumps(registry))
+            frame = t.frame_containing("● launch default")
+            self.assertRegex(frame, r"slot-1.*main login.*slot-2.*● launch default")
+            t.since_input = len(t.data)
+            main_auth = Path(self.env["CODEX_HOME"], "auth.json")
+            main_auth.write_bytes((self.second / "auth.json").read_bytes())
+            frame = t.frame_containing("● main + default")
+            self.assertIn("slot-2", frame)
+            self.assertNotIn("● launch default", frame)
+            t.send(b"q")
+
+    def test_default_roles_and_stale_snapshot_recovery(self):
+        from demo_workflows import demo_usage
+        registry = json.loads(self.saved.read_text())
+        path = self.registry.parent / "changes.json"
+        data = json.dumps(demo_usage(registry["accounts"]))
+        path.write_text(data)
+        with self.screen("tui", "--from-json", path) as t:
+            path.unlink()
+            registry["default"] = 2
+            self.saved.write_text(json.dumps(registry))
+            frame = t.frame_containing("Stale as of")
+            self.assertNotIn("● launch default", frame)
+            path.write_text(data)
+            self.assertNotIn("Stale as of", t.frame_containing("● launch default"))
+            t.send(b"q")
+        accounts = json.loads(self.command("list", "--json").stdout)["accounts"]
+        self.assertEqual([(a["isMainLogin"], a["isLaunchDefault"], a["isDefault"])
+                          for a in accounts], [(True, False, True), (False, True, False)])
 
     def test_switch_scope_keyboard_on_small_terminal(self):
         main_auth = Path(self.env["CODEX_HOME"], "auth.json")
@@ -1041,7 +1075,7 @@ class Dashboard(Accounts):
                 self.assertRegex(title, rf"^{account['number']}\s+{re.escape(email)}\s+"
                                  rf"\[{account['alias']}\]\s+· pro\b")
                 self.assertIn(f"Reset vouchers: {count}", title)
-                self.assertEqual("active" in title, account["number"] == 2)
+                self.assertEqual("● main + default" in title, account["number"] == 2)
                 self.assertEqual("default" in title, account["number"] == 2)
                 _, quota_y = t.mouse_target(f"{left}% left", within_text=True)
                 self.assertEqual(quota_y, identity_y + 1)
@@ -1102,7 +1136,7 @@ class Dashboard(Accounts):
             t.open_picker("Switch account...")
             t.wait("research-")
             t.wait("disabled")
-            t.wait("active")
+            t.wait("● main + default")
             t.wait("default")
             t.send(b"\r")
             t.wait("Switch to which account?")
