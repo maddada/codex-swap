@@ -116,7 +116,18 @@ fn execute(cli: &Cli) -> anyhow::Result<()> {
         } => launch::login(cli, account, *device_auth),
         Action::Resolve { account, output } => commands::resolve(cli, account.as_deref(), output),
         #[cfg(target_os = "linux")]
-        Action::ResumeSwitched { slot, owner, uuid } => restart::resume(cli, *slot, owner, uuid),
+        Action::Sessions { to, pid } => restart::sessions(cli, to.as_deref(), pid),
+        #[cfg(target_os = "linux")]
+        Action::ResumeTerminal { directory } => restart::resume_terminal(directory.to_owned()),
+        #[cfg(target_os = "linux")]
+        Action::ResumeDetached { directory } => restart::resume_detached(directory),
+        #[cfg(target_os = "linux")]
+        Action::ResumeSwitched {
+            slot,
+            owner,
+            uuid,
+            independent,
+        } => restart::resume(cli, *slot, owner, uuid, *independent),
         Action::Run {
             restartable,
             account,

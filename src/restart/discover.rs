@@ -1,5 +1,7 @@
 //! Attribute a foreground Linux Codex TUI to one persisted thread. A filename,
 //! process name or recent modification time alone is not a session identity.
+mod index;
+
 use super::valid_uuid;
 use anyhow::{Context, Result, bail, ensure};
 use serde::Deserialize;
@@ -30,8 +32,31 @@ impl std::fmt::Display for BlockedSessions {
 
 impl std::error::Error for BlockedSessions {}
 
+/// Display-only hint when the process denies access to its file descriptors.
+/// Eligibility still requires full inspection of the executable and terminal.
+fn controlling_tty(pid: u32) -> Option<PathBuf> {
+    let stat = fs::read(format!("/proc/{pid}/stat")).ok()?;
+    let end = stat.iter().rposition(|b| *b == b')')?;
+    let device: u32 = std::str::from_utf8(&stat[end + 1..])
+        .ok()?
+        .split_whitespace()
+        .nth(4)?
+        .parse()
+        .ok()?;
+    if device == 0 {
+        return None;
+    }
+    fs::read_dir("/dev/pts").ok()?.flatten().find_map(|entry| {
+        let meta = entry.metadata().ok()?;
+        (meta.file_type().is_char_device() && meta.rdev() == u64::from(device))
+            .then(|| entry.path())
+    })
+}
+
 pub(super) fn blocker(pid: u32, reason: impl std::fmt::Display) -> String {
-    let tty = fs::read_link(format!("/proc/{pid}/fd/0")).ok();
+    let tty = fs::read_link(format!("/proc/{pid}/fd/0"))
+        .ok()
+        .or_else(|| controlling_tty(pid));
     let terminal = tty
         .as_deref()
         .and_then(|p| p.strip_prefix("/dev/pts").ok())
@@ -54,9 +79,11 @@ pub(super) struct Session {
     rollout: PathBuf,
     inode: (u64, u64),
     forked_from: Option<String>,
+    guardians: BTreeSet<String>,
 }
 
 pub(super) struct History {
+    main: PathBuf,
     sessions: PathBuf,
     locks: PathBuf,
     sqlite: PathBuf,
@@ -65,6 +92,7 @@ pub(super) struct History {
 impl History {
     fn open(main: &Path) -> Result<Self> {
         Ok(Self {
+            main: main.canonicalize()?,
             sessions: main
                 .join("sessions")
                 .canonicalize()
@@ -79,8 +107,8 @@ impl History {
         })
     }
 
-    pub(super) fn session(&self, pid: u32, configured: &OsStr) -> Result<Session> {
-        inspect(pid, &self.sessions, &self.locks, &self.sqlite, configured)
+    pub(super) fn session(&self, pid: u32, configured: &OsStr, root: &Path) -> Result<Session> {
+        inspect(pid, self, configured, root)
     }
 }
 
@@ -120,9 +148,14 @@ pub(super) fn inspect_group<T>(
     Ok(result)
 }
 
-pub(super) fn discover(pids: &[u32], main: &Path, configured: &OsStr) -> Result<Vec<Session>> {
+pub(super) fn discover(
+    pids: &[u32],
+    main: &Path,
+    configured: &OsStr,
+    root: &Path,
+) -> Result<Vec<Session>> {
     Ok(inspect_group(pids, main, |history, pid| {
-        Ok((history.session(pid, configured)?, ()))
+        Ok((history.session(pid, configured, root)?, ()))
     })?
     .into_iter()
     .map(|(session, ())| session)
@@ -137,10 +170,14 @@ fn rollout_id<'a>(name: &'a str, path: &Path, sessions: &Path) -> Result<&'a str
     let (stamp, id) = stem
         .split_at_checked(19)
         .context("invalid rollout filename")?;
-    let id = id
-        .strip_prefix('-')
-        .filter(|id| valid_uuid(id))
-        .context("invalid rollout thread ID")?;
+    // Newer clients can append a second UUID. Only the first identifies
+    // the writer, which must also match the metadata and exclusive lock.
+    let ids = id.strip_prefix('-').context("invalid rollout thread ID")?;
+    let id = match ids.split_once('_') {
+        Some((thread, suffix)) if valid_uuid(suffix) => thread,
+        _ => ids,
+    };
+    ensure!(valid_uuid(id), "invalid rollout thread ID");
     ensure!(
         stamp.is_ascii()
             && chrono::NaiveDateTime::parse_from_str(stamp, "%Y-%m-%dT%H-%M-%S").is_ok(),
@@ -217,20 +254,22 @@ fn native_executable(name: &OsStr, links: u64, configured: &OsStr) -> bool {
     name == "codex" || Some(name) == Path::new(configured).file_name()
 }
 
-fn inspect(
-    pid: u32,
-    sessions: &Path,
-    locks: &Path,
-    sqlite: &Path,
-    configured: &OsStr,
-) -> Result<Session> {
+fn inspect(pid: u32, history: &History, configured: &OsStr, root: &Path) -> Result<Session> {
+    let History {
+        sessions,
+        locks,
+        sqlite,
+        ..
+    } = history;
     let proc = PathBuf::from(format!("/proc/{pid}"));
     ensure!(
         fs::metadata(&proc)?.uid() == unsafe { libc::geteuid() },
         "process owner changed"
     );
     let image = proc.join("exe");
-    let exe = fs::read_link(&image)?;
+    let exe = fs::read_link(&image).context(
+        "cannot inspect /proc executable; check access or finish this terminal manually",
+    )?;
     let executable = fs::metadata(&image)?;
     let name = exe.file_name().context("unrecognized executable")?;
     ensure!(
@@ -268,8 +307,8 @@ fn inspect(
     );
     let start_ticks = field(19)?.parse()?;
 
-    let mut lock_id = None;
-    let mut rollout = None;
+    let mut writers = BTreeSet::new();
+    let mut rollouts = Vec::new();
     let mut state_db = false;
     for entry in fs::read_dir(proc.join("fd"))? {
         let entry = entry?;
@@ -299,10 +338,7 @@ fn inspect(
                 held && same_file(&entry.path(), &path)?,
                 "no stable exclusive thread writer"
             );
-            ensure!(
-                lock_id.replace(id.to_owned()).is_none(),
-                "this terminal owns multiple threads; finish the extra threads before restarting"
-            );
+            ensure!(writers.insert(id.to_owned()), "duplicate thread writer");
         } else if name.starts_with("rollout-") && name.ends_with(".jsonl") {
             let id = rollout_id(name, &path, sessions)?;
             ensure!(
@@ -319,17 +355,8 @@ fn inspect(
                 flags & libc::O_APPEND != 0 && flags & libc::O_ACCMODE != libc::O_RDONLY,
                 "rollout is not open for append"
             );
-            ensure!(
-                rollout
-                    .replace((id.to_owned(), path, entry.path()))
-                    .is_none(),
-                "this terminal has multiple session logs open; finish the extra threads before restarting"
-            );
-        } else if name
-            .strip_prefix("state_")
-            .and_then(|s| s.strip_suffix(".sqlite"))
-            .is_some_and(|s| !s.is_empty() && s.bytes().all(|b| b.is_ascii_digit()))
-        {
+            rollouts.push((id.to_owned(), path, entry.path()));
+        } else if index::state_file(name) {
             ensure!(
                 path.parent() == Some(sqlite)
                     && path.canonicalize()? == path
@@ -339,30 +366,52 @@ fn inspect(
             state_db = true;
         }
     }
-    ensure!(state_db, "no open shared SQLite state database");
-    let (id, path, fd) = rollout.context("no persisted rollout open in this TUI")?;
+    let mut primary = None;
+    let mut guardians = BTreeSet::new();
+    let mut parents = BTreeSet::new();
+    for (id, path, fd) in rollouts {
+        ensure!(
+            writers.remove(&id),
+            "open rollout and thread writer do not match"
+        );
+        let opened = open_regular(&fd)?;
+        let m = opened.metadata()?;
+        let inode = (m.dev(), m.ino());
+        let saved = fs::metadata(&path)?;
+        ensure!(
+            (saved.dev(), saved.ino()) == inode && same_file(&fd, &path)?,
+            "rollout changed during discovery"
+        );
+        match verify_header(opened, &id, &cwd)? {
+            Thread::Cli(forked_from) => ensure!(
+                primary.replace((id, path, inode, forked_from)).is_none(),
+                "this terminal owns multiple CLI threads; finish or close the other conversations first"
+            ),
+            Thread::Guardian(parent) => {
+                parents.insert(parent);
+                guardians.insert(id);
+            }
+        }
+    }
+    let (id, path, inode, forked_from) =
+        primary.context("no persisted rollout open in this TUI")?;
     ensure!(
-        lock_id.as_ref() == Some(&id),
-        "open rollout and thread writer do not match"
+        writers.is_empty(),
+        "thread writer has no matching open log; save or finish the extra thread before retrying"
+    );
+    ensure!(
+        parents.iter().all(|parent| parent == &id),
+        "guardian belongs to another conversation"
     );
     ensure!(
         requested.as_deref().is_none_or(|s| s == id),
         "Codex changed its thread since launch"
     );
-    let opened = open_regular(&fd)?;
-    let m = opened.metadata()?;
-    let inode = (m.dev(), m.ino());
-    let saved = fs::metadata(&path)?;
-    ensure!(
-        (saved.dev(), saved.ino()) == inode && same_file(&fd, &path)?,
-        "rollout changed during discovery"
-    );
-    let forked_from = verify_header(opened, &id, &cwd)?;
     ensure!(
         forked_from.is_none() || requested.is_some(),
         "a forked thread must have been opened with its explicit resume UUID"
     );
-    Ok(Session {
+    let session = Session {
         pid,
         uuid: id,
         cwd,
@@ -372,7 +421,19 @@ fn inspect(
         rollout: path,
         inode,
         forked_from,
-    })
+        guardians,
+    };
+    // Idle pools may close every database handle. Neither the filename
+    // nor a database row alone can establish ownership of a conversation.
+    if !state_db {
+        ensure!(
+            super::supervisor::marker(root, pid)?.is_some(),
+            "no open shared SQLite database or registered terminal supervisor"
+        );
+        index::verify_idle(history, &session, &args)
+            .context("cannot confirm idle session in shared SQLite history")?;
+    }
+    Ok(session)
 }
 
 fn same_file(a: &Path, b: &Path) -> Result<bool> {
@@ -389,7 +450,13 @@ fn open_regular(path: &Path) -> Result<File> {
     Ok(f)
 }
 
-fn verify_header(f: File, id: &str, cwd: &Path) -> Result<Option<String>> {
+#[derive(PartialEq)]
+enum Thread {
+    Cli(Option<String>),
+    Guardian(String),
+}
+
+fn verify_header(f: File, id: &str, cwd: &Path) -> Result<Thread> {
     #[derive(Deserialize)]
     struct Header {
         #[serde(rename = "type")]
@@ -400,6 +467,7 @@ fn verify_header(f: File, id: &str, cwd: &Path) -> Result<Option<String>> {
     struct Metadata {
         id: String,
         session_id: Option<String>,
+        parent_thread_id: Option<String>,
         forked_from_id: Option<String>,
         cwd: PathBuf,
         source: serde_json::Value,
@@ -416,23 +484,40 @@ fn verify_header(f: File, id: &str, cwd: &Path) -> Result<Option<String>> {
     let header: Header = serde_json::from_slice(&first)
         .ok()
         .context("invalid rollout metadata")?;
+    let guardian = header.payload.source == serde_json::json!({"subagent":{"other":"guardian"}});
     ensure!(
         header.kind == "session_meta"
             && header.payload.id == id
-            && header.payload.session_id.as_ref().is_none_or(|s| s == id)
             && header
                 .payload
                 .forked_from_id
                 .as_deref()
                 .is_none_or(valid_uuid)
-            && header.payload.source.as_str() == Some("cli"),
+            && (guardian || header.payload.source.as_str() == Some("cli")),
         "rollout is not the expected interactive CLI thread"
     );
     ensure!(
         header.payload.cwd.is_absolute() && header.payload.cwd.canonicalize()? == cwd,
         "rollout working directory differs from its terminal"
     );
-    Ok(header.payload.forked_from_id)
+    let meta = header.payload;
+    if guardian {
+        let parent = meta.parent_thread_id.context("missing guardian parent")?;
+        ensure!(
+            valid_uuid(&parent)
+                && parent != id
+                && meta.session_id.as_ref() == Some(&parent)
+                && meta.forked_from_id.is_none(),
+            "invalid guardian lineage"
+        );
+        Ok(Thread::Guardian(parent))
+    } else {
+        ensure!(
+            meta.session_id.as_deref().is_none_or(|s| s == id),
+            "CLI session ID mismatch"
+        );
+        Ok(Thread::Cli(meta.forked_from_id))
+    }
 }
 
 impl Session {
@@ -452,7 +537,7 @@ impl Session {
             "saved rollout was replaced"
         );
         ensure!(
-            verify_header(f, &self.uuid, &self.cwd)? == self.forked_from,
+            verify_header(f, &self.uuid, &self.cwd)? == Thread::Cli(self.forked_from.clone()),
             "saved thread lineage changed"
         );
         Ok(())
@@ -526,6 +611,13 @@ mod tests {
         let name = format!("rollout-2026-11-29T20-00-00-{id}.jsonl");
         let path = dir.join(&name);
         assert_eq!(rollout_id(&name, &path, &home).unwrap(), id);
+        let suffix = "019abcde-0000-7000-8000-1234567890bb";
+        let dual = name.replace(".jsonl", &format!("_{suffix}.jsonl"));
+        assert_eq!(rollout_id(&dual, &dir.join(&dual), &home).unwrap(), id);
+        for tail in ["_bad", "_", "_a_b", &format!("_{suffix}_{suffix}")] {
+            let bad = name.replace(".jsonl", &format!("{tail}.jsonl"));
+            assert!(rollout_id(&bad, &dir.join(&bad), &home).is_err());
+        }
         assert!(rollout_id(&name, &home.join(&name), &home).is_err());
         let mut file = File::create(&path).unwrap();
         let header = serde_json::json!({"type":"session_meta","payload":{"id":id,"cwd":home,"source":"cli"}});
@@ -541,6 +633,7 @@ mod tests {
             rollout: path.clone(),
             inode: (stat.dev(), stat.ino()),
             forked_from: None,
+            guardians: BTreeSet::new(),
         };
         s.verify_saved().unwrap();
         for (field, value) in [

@@ -868,6 +868,35 @@ class Dashboard(Accounts):
                 self.assertEqual(self.exitcode, 0, self.output)
                 self.assertEqual(before, self.saved.read_bytes())
 
+    @unittest.skipUnless(sys.platform.startswith("linux"), "Linux session discovery")
+    def test_sessions_handles_closed_reader(self):
+        reader, writer = os.pipe()
+        os.close(reader)
+        with os.fdopen(writer, "wb") as pipe:
+            result = subprocess.run([BINARY, "sessions"], env=self.env,
+                                    stdout=pipe, stderr=subprocess.PIPE, timeout=5)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertNotIn(b"panicked", result.stderr)
+
+    @unittest.skipUnless(sys.platform.startswith("linux"), "Linux session smoke tests")
+    def test_native_smoke_rejects_unavailable_inputs_before_isolation(self):
+        runner = Path(__file__).with_name("test_restart_sessions.py")
+        with tempfile.TemporaryDirectory(dir="/tmp") as folder:
+            hidden = Path(folder) / "client"
+            hidden.symlink_to("/bin/true")
+            for args, reason in [
+                (["/bin/true", "--scenario", "guardian"], "Supported native scenarios"),
+                (["/bin/true", "--herdr", "/bin/true", "--scenario", "idle"], "Supported native scenarios"),
+                (["/bin/true", "--herdr", "/bin/true", "--scenario", "nested"], "--old-xswap"),
+                ([hidden], "--native-codex must be outside /tmp"),
+                (["/bin/true", "--herdr", hidden], "--herdr must be outside /tmp"),
+            ]:
+                with self.subTest(args=args):
+                    result = subprocess.run([sys.executable, "-B", runner, BINARY, "--native-codex", *args],
+                                            env=self.env, capture_output=True, text=True, timeout=5)
+                    self.assertEqual(result.returncode, 2, result.stderr)
+                    self.assertIn(reason, result.stderr)
+
     def test_switch_rechecks_global_login(self):
         registry = self.saved.read_bytes()
         main_auth = Path(self.env["CODEX_HOME"], "auth.json")

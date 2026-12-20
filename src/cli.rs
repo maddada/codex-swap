@@ -53,6 +53,16 @@ impl Cli {
 
 #[derive(Subcommand)]
 pub enum Action {
+    /// Inspect running Codex terminals or move selected PIDs without changing the main login (Linux).
+    #[cfg(target_os = "linux")]
+    Sessions {
+        /// Target account for the selected sessions. Omit for diagnostics.
+        #[arg(long, requires = "pid", conflicts_with = "stop_codex")]
+        to: Option<String>,
+        /// Repeat to move more than one verified Codex session.
+        #[arg(long, requires = "to")]
+        pid: Vec<u32>,
+    },
     /// Open the interactive account and quota dashboard.
     Tui {
         /// Display quota from a saved usage --json report; refresh rereads this file.
@@ -176,7 +186,7 @@ pub enum Action {
     Status(Output),
     /// Activate an account for bare Codex and future xswap launches; no account rotates to the next enabled account.
     Switch {
-        /// Confirm, restart and resume verified local Codex sessions (Linux, tmux).
+        /// Confirm, restart and resume verified local Codex sessions (Linux).
         #[arg(long, conflicts_with = "stop_codex")]
         restart_sessions: bool,
         /// Slot number, alias, email, or 'default' for the original Codex home.
@@ -205,7 +215,15 @@ pub enum Action {
     },
     #[cfg(target_os = "linux")]
     #[command(hide = true)]
+    ResumeTerminal { directory: PathBuf },
+    #[cfg(target_os = "linux")]
+    #[command(hide = true)]
+    ResumeDetached { directory: PathBuf },
+    #[cfg(target_os = "linux")]
+    #[command(hide = true)]
     ResumeSwitched {
+        #[arg(long)]
+        independent: bool,
         slot: u32,
         owner: String,
         uuid: String,

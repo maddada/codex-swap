@@ -260,7 +260,8 @@ impl Frame {
 
     #[cfg(target_os = "linux")]
     pub(super) fn switch_panel(width: u16, height: u16, menu_len: usize) -> Self {
-        Self::panel(width, height, super::Operation::Switch, menu_len, menu_len)
+        let buttons = menu_len.min(usize::from(height.saturating_sub(7) / 2).max(2));
+        Self::panel(width, height, super::Operation::Switch, menu_len, buttons)
     }
 
     fn panel(
