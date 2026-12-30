@@ -185,6 +185,47 @@ def start_session(fixture, name, session, tracked=True, restartable=False, *, bi
     return child, master, cwd, rollout, original
 
 
+def ended_by_signal(f):
+    """What ends the launcher reaches Codex, which may finish first, and no marker stays behind."""
+    f.command("add", "--alias", "alpha", check=True)
+    markers = lambda: list(f.data.glob(".restart-client-*"))
+    cases = [("term", "save-first", lambda c, _: c.send_signal(signal.SIGTERM), 0),
+             ("hangup", "save-first", lambda c, _: c.send_signal(signal.SIGHUP), 0),
+             ("stuck", "never-ends", lambda c, _: c.send_signal(signal.SIGTERM), 128 + signal.SIGKILL),
+             ("ctrl-c", "plain", lambda _, terminal: os.write(terminal, b"\x03"), 128 + signal.SIGINT)]
+    for name, flag, end, code in cases:
+        child, terminal, cwd, *_ = start_session(f, name, SESSIONS[0], flags=(flag,))
+        try:
+            assert len(markers()) == 1, (name, "is not supervised", markers())
+            client = int((cwd / "started").read_text().splitlines()[0])
+            assert client != child.pid
+            end(child, terminal)
+            assert child.wait(timeout=9) == code, (name, child.returncode)
+            assert not Path(f"/proc/{client}").exists(), (name, "left its client running")
+            assert (cwd / "saved").exists() == (flag == "save-first"), (name, "was cut off")
+            assert not markers(), (name, "left", markers())
+        finally:
+            if child.poll() is None:
+                child.kill()
+                child.wait()
+            os.close(terminal)
+    # Nothing can be passed on by a launcher that is killed itself: the next one clears up.
+    killed, terminal, *_ = start_session(f, "killed", SESSIONS[0])
+    live, other, *_ = start_session(f, "live", SESSIONS[1])
+    killed.kill()
+    killed.wait()
+    os.close(terminal)
+    assert len(markers()) == 2, markers()
+    last, third, *_ = start_session(f, "last", SESSIONS[0], flags=("untracked",))
+    left = {marker.name.split("-")[2] for marker in markers()}
+    assert left == {str(live.pid), str(last.pid)}, left
+    for child, terminal in ((live, other), (last, third)):
+        child.terminate()
+        child.wait(timeout=9)
+        os.close(terminal)
+    assert not markers(), markers()
+
+
 def exercise(f):
     sessions = []
     try:
@@ -1234,7 +1275,8 @@ def main():
                  "herdr": herdr_handoff, "herdr-v1": lambda f: herdr_handoff(f, True),
                  "mixed": mixed_terminals, "nested": nested_herdr, "idle": idle_handoff, "failed-target": failed_target_launch, "rotation": login_rotation, "selected": selected_move, "rollback": rollback_stopped,
                  "handoff": exercise, "attach-failure": failed_attach, "upgrade": upgraded_executable,
-                 "guardian": guardian_handoff, "detached-clean-exit": detached_clean_exit}
+                 "guardian": guardian_handoff, "detached-clean-exit": detached_clean_exit,
+                 "ended-by-signal": ended_by_signal}
     parser.add_argument("--scenario", choices=scenarios, help="only run this isolated scenario")
     opts = parser.parse_args()
     if sys.platform != "linux":

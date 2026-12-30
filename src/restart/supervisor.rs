@@ -1,6 +1,7 @@
 //! A foreground launcher keeps the user's original terminal available while
 //! Codex exits and reconnects it only for an explicitly confirmed handoff.
 use anyhow::{Context, Result, ensure};
+use fs2::FileExt as _;
 use serde::{Deserialize, Serialize};
 use std::{
     fs::{self, File},
@@ -15,6 +16,36 @@ use std::{
     process::{Command, ExitStatus},
 };
 
+const MARKER: &str = ".restart-client-";
+
+/// Clears the markers of launchers that were killed, which could not remove them.
+///
+/// A launcher holds its marker locked, so one whose number means nothing here (another container
+/// sharing this data folder) keeps it. One from before the lock is known by its live process.
+fn clear_abandoned(root: &Path) {
+    for entry in fs::read_dir(root).into_iter().flatten().flatten() {
+        let name = entry.file_name();
+        let Some(name) = name.to_str().filter(|name| name.starts_with(MARKER)) else {
+            continue;
+        };
+        let pid = name[MARKER.len()..]
+            .split('-')
+            .next()
+            .and_then(|pid| pid.parse().ok());
+        let Some(pid) = pid else { continue };
+        if marker_name(pid).is_ok_and(|live| live == name) {
+            continue;
+        }
+        let path = entry.path();
+        if !entry.file_type().is_ok_and(|kind| kind.is_dir()) {
+            continue;
+        }
+        if File::open(&path).is_ok_and(|dir| dir.try_lock_exclusive().is_ok()) {
+            let _ = fs::remove_dir_all(&path);
+        }
+    }
+}
+
 fn marker_name(pid: u32) -> Result<String> {
     let stat = fs::read(format!("/proc/{pid}/stat"))?;
     let end = stat
@@ -26,7 +57,7 @@ fn marker_name(pid: u32) -> Result<String> {
         .nth(19)
         .context("missing process start time")?
         .parse()?;
-    Ok(format!(".restart-client-{pid}-{birth}"))
+    Ok(format!("{MARKER}{pid}-{birth}"))
 }
 
 /// This protocol is owned by the user-private registry. The live process must
@@ -233,6 +264,7 @@ pub(super) fn run_once(prepared: crate::launch::Prepared, pane: bool) -> Result<
         "could not save original terminal settings"
     );
     let original = unsafe { original.assume_init() };
+    clear_abandoned(&root);
     let dir = tempfile::Builder::new()
         .prefix(&marker_name(std::process::id())?)
         .rand_bytes(0)
@@ -240,6 +272,8 @@ pub(super) fn run_once(prepared: crate::launch::Prepared, pane: bool) -> Result<
         .tempdir_in(root)
         .context("create restartable terminal marker")?;
     let directory = File::open(dir.path())?;
+    // Only keeps `clear_abandoned` away; a file system without locks loses nothing else.
+    let _ = directory.try_lock_exclusive();
     crate::fsutil::create_json(
         &dir.path().join("supervisor.json"),
         &Registration {
@@ -265,10 +299,12 @@ pub(super) fn run_once(prepared: crate::launch::Prepared, pane: bool) -> Result<
             Ok(())
         });
     }
+    let signals = super::signals::Held::new()?;
     let mut child = command
         .spawn()
         .context("could not start restartable Codex")?;
-    let status = child.wait()?;
+    let status = signals.wait(&mut child)?;
+    drop(signals);
     drop((lease, snapshot_lease));
     let foreground = unsafe { libc::tcgetpgrp(0) == libc::getpgrp() };
     // Codex may handle TERM and return an ordinary exit status. A ticket
@@ -312,6 +348,31 @@ mod tests {
         assert!(matches!(ticket, Ticket::Tmux { child: 8, .. }));
         assert!(ticket.recovery_hint().contains("attach command"));
         assert_eq!(serde_json::to_value(ticket)?, wire);
+        Ok(())
+    }
+
+    #[test]
+    fn only_abandoned_markers_are_cleared() -> Result<()> {
+        let root = tempfile::tempdir()?;
+        let marker = |name: &str| -> Result<PathBuf> {
+            let dir = root.path().join(name);
+            fs::create_dir(&dir)?;
+            fs::write(dir.join("supervisor.json"), "{}")?;
+            Ok(dir)
+        };
+        let live = marker(&marker_name(std::process::id())?)?;
+        // This process's number, but one that started at another time.
+        let ended = marker(&format!("{MARKER}{}-1", std::process::id()))?;
+        let elsewhere = marker(&format!("{MARKER}4194303-1"))?;
+        let held = File::open(&elsewhere)?;
+        held.try_lock_exclusive()?;
+        let other = marker("accounts")?;
+        clear_abandoned(root.path());
+        assert!(live.is_dir() && elsewhere.is_dir() && other.is_dir());
+        assert!(!ended.exists());
+        drop(held);
+        clear_abandoned(root.path());
+        assert!(!elsewhere.exists() && live.is_dir());
         Ok(())
     }
 
