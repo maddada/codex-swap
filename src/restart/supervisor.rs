@@ -376,7 +376,12 @@ mod tests {
         assert!(live.is_dir() && elsewhere.is_dir() && other.is_dir());
         assert!(!ended.exists());
         drop(held);
-        clear_abandoned(root.path());
+        // A process another test starts at this moment holds the same lock until it runs its program.
+        let until = std::time::Instant::now() + std::time::Duration::from_secs(5);
+        while elsewhere.exists() && std::time::Instant::now() < until {
+            clear_abandoned(root.path());
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        }
         assert!(!elsewhere.exists() && live.is_dir());
         Ok(())
     }
