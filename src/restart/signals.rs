@@ -13,7 +13,7 @@ use std::{
     process::{Child, ExitStatus},
     sync::{
         Mutex,
-        atomic::{AtomicI32, Ordering},
+        atomic::{AtomicBool, AtomicI32, Ordering},
     },
     time::{Duration, Instant},
 };
@@ -25,8 +25,16 @@ const OUTLIVED: [i32; 2] = [libc::SIGINT, libc::SIGQUIT];
 
 /// Where the handler writes a signal's number, -1 while no supervisor waits.
 static PIPE: AtomicI32 = AtomicI32::new(-1);
+/// Whether one of `PASSED_ON` came. A switch signals Codex itself and never the launcher, so any
+/// that comes here means the end, also when Codex is just being moved to another account.
+static ASKED_TO_END: AtomicBool = AtomicBool::new(false);
+
+pub(super) fn asked_to_end() -> bool {
+    ASKED_TO_END.load(Ordering::Relaxed)
+}
 
 extern "C" fn note(signal: i32) {
+    ASKED_TO_END.store(true, Ordering::Relaxed);
     let fd = PIPE.load(Ordering::Relaxed);
     if fd >= 0 {
         unsafe {

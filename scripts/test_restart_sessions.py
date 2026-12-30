@@ -17,6 +17,7 @@ import subprocess
 import sys
 import tempfile
 import termios
+import threading
 import time
 
 from demo_workflows import credentials
@@ -224,6 +225,37 @@ def ended_by_signal(f):
         child.wait(timeout=9)
         os.close(terminal)
     assert not markers(), markers()
+
+
+def ended_during_switch(f):
+    """An end that comes while a switch moves the session is an end, not a restart."""
+    child, terminal, cwd, rollout, original = start_session(
+        f, "leaving", SESSIONS[0], restartable=True, flags=("save-first",))
+    ended = []
+    def end():
+        try:
+            eventually(lambda: list(f.data.glob(".restart-client-*/attach.json")), "no handoff began")
+            time.sleep(0.3)  # The switch has asked the client, which is still writing.
+            child.send_signal(signal.SIGTERM)
+            ended.append(child.wait(timeout=9))
+        except Exception as error:  # Reported below: a thread's own failure would be lost.
+            ended.append(error)
+    ending = threading.Thread(target=end)
+    try:
+        code, text = f.switch(["switch", "beta", "--restart-sessions"], b"[y/N]", b"y\n",
+                              on_prompt=ending.start)
+        ending.join()
+        assert ended == [0], (ended, text)
+        assert (cwd / "saved").exists() and not (cwd / "resumed").exists(), text
+        assert code != 0 and SESSIONS[0] in text, text
+        assert rollout.read_text() == original
+        assert not list(f.data.glob(".restart-client-*"))
+        print("OK: a launcher that is ended during a switch leaves, and the switch names the chat")
+    finally:
+        if child.poll() is None:
+            child.kill()
+            child.wait()
+        os.close(terminal)
 
 
 def exercise(f):
@@ -1276,7 +1308,8 @@ def main():
                  "mixed": mixed_terminals, "nested": nested_herdr, "idle": idle_handoff, "failed-target": failed_target_launch, "rotation": login_rotation, "selected": selected_move, "rollback": rollback_stopped,
                  "handoff": exercise, "attach-failure": failed_attach, "upgrade": upgraded_executable,
                  "guardian": guardian_handoff, "detached-clean-exit": detached_clean_exit,
-                 "ended-by-signal": ended_by_signal}
+                 "ended-by-signal": ended_by_signal,
+                 "ended-during-switch": ended_during_switch}
     parser.add_argument("--scenario", choices=scenarios, help="only run this isolated scenario")
     opts = parser.parse_args()
     if sys.platform != "linux":
