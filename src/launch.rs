@@ -62,6 +62,10 @@ fn check_overrides(args: &[OsString], shared: bool) -> Result<()> {
 pub enum Mode {
     Account,
     ShareHistory,
+    /// Share, and add the history the account kept to itself to the main home.
+    MergeHistory,
+    /// Stop sharing: the account keeps its own conversations from here on.
+    OwnHistory,
     Restartable,
     #[cfg(unix)]
     Launcher,
@@ -144,17 +148,39 @@ pub(crate) fn prepare_in_store(
         };
     let selected = selection.account;
     let home = selection.home;
-    let share_requested = matches!(mode, Mode::ShareHistory | Mode::Restartable);
-    let shared = share_requested
-        || selected.as_ref().is_some_and(|a| a.share_history)
-        || home == store.data.main_home;
+    let share_requested = matches!(
+        mode,
+        Mode::ShareHistory | Mode::MergeHistory | Mode::Restartable
+    );
+    let own_requested = mode == Mode::OwnHistory;
+    if own_requested {
+        match &selected {
+            None => bail!("choose a saved account for --no-share-history"),
+            Some(account) if home == store.data.main_home => bail!(
+                "account {} is the main Codex login, so its conversations are in the main home; xswap switch to another account first, then run --no-share-history",
+                account.number
+            ),
+            Some(_) => (),
+        }
+    }
+    let shared = !own_requested
+        && (share_requested
+            || selected.as_ref().is_some_and(|a| a.share_history)
+            || home == store.data.main_home);
     check_overrides(args, shared)?;
     let enabling = selected
         .as_ref()
         .is_some_and(|a| share_requested && !a.share_history);
+    let disabling = match &selected {
+        Some(account) if own_requested => {
+            account.share_history
+                || sharing::check_private_history(&store.data.main_home, &home).is_err()
+        }
+        _ => false,
+    };
     let lease = store.lease(
         &home,
-        enabling && selected.as_ref().is_some_and(|a| a.home == home),
+        disabling || enabling && selected.as_ref().is_some_and(|a| a.home == home),
     )?;
     let snapshot_lease = selected
         .as_ref()
@@ -173,7 +199,7 @@ pub(crate) fn prepare_in_store(
             sharing::config(&store.data.main_home, &home)?;
             config_assets::share(&store.data.main_home, &home, args)?;
         }
-        if !shared {
+        if !shared && !disabling {
             sharing::check_private_history(&store.data.main_home, &home)?;
         }
     }
@@ -189,7 +215,18 @@ pub(crate) fn prepare_in_store(
     }
     if let Some(account) = &selected {
         if enabling {
-            crate::account_state::enable_history(&mut store, account.number)?;
+            crate::account_state::enable_history(
+                &mut store,
+                account.number,
+                mode == Mode::MergeHistory,
+            )?;
+        } else if disabling {
+            crate::account_state::disable_history(&mut store, account.number)?;
+            eprintln!(
+                "xswap: account {} keeps its own conversations from now on. Earlier ones stay in {}.",
+                account.number,
+                fsutil::display_path(&store.data.main_home)
+            );
         } else if shared && home != store.data.main_home {
             sharing::history(&store.data.main_home, &home)?;
         }
@@ -213,7 +250,7 @@ pub(crate) fn prepare_in_store(
         cmd.arg("--no-daemon");
     }
     cmd.args(args);
-    if enabling {
+    if enabling || disabling {
         let exclusive = snapshot_lease.as_ref().unwrap_or(&lease);
         #[cfg(windows)]
         FileExt::unlock(exclusive)?;

@@ -43,8 +43,8 @@ const CONFIG_ITEMS: &[&str] = &[
     "rules",
     "agents",
 ];
-const HISTORY_DIRS: &[&str] = &["sessions", "archived_sessions", "thread-writer-locks"];
-const HISTORY_FILES: &[&str] = &["history.jsonl", "session_index.jsonl"];
+pub(crate) const HISTORY_DIRS: &[&str] = &["sessions", "archived_sessions", "thread-writer-locks"];
+pub(crate) const HISTORY_FILES: &[&str] = &["history.jsonl", "session_index.jsonl"];
 
 fn link(source: &Path, dest: &Path) -> Result<()> {
     link_with_kind(source, dest, source.is_dir())
@@ -122,7 +122,31 @@ pub(crate) struct HistoryLinks {
     created: Vec<(PathBuf, PathBuf, bool)>,
 }
 
-fn history_items() -> impl Iterator<Item = (&'static str, bool)> {
+/// Removes the link itself, never what it leads to.
+pub(crate) fn remove_link(path: &Path, _directory: bool) -> std::io::Result<()> {
+    #[cfg(windows)]
+    if _directory {
+        return fs::remove_dir(path);
+    }
+    fs::remove_file(path)
+}
+
+/// Whether `dest` is a link that leads to `source`.
+pub(crate) fn links_to(source: &Path, dest: &Path) -> Result<bool> {
+    match fs::symlink_metadata(dest) {
+        Ok(metadata) if metadata.file_type().is_symlink() => {
+            let target = dest
+                .parent()
+                .context("link parent")?
+                .join(fs::read_link(dest)?);
+            Ok(crate::fsutil::absolute(&target)? == crate::fsutil::absolute(source)?)
+        }
+        Err(e) if e.kind() != ErrorKind::NotFound => Err(e.into()),
+        _ => Ok(false),
+    }
+}
+
+pub(crate) fn history_items() -> impl Iterator<Item = (&'static str, bool)> {
     HISTORY_DIRS
         .iter()
         .map(|&n| (n, true))
@@ -172,18 +196,14 @@ impl HistoryLinks {
 
     pub(crate) fn rollback(&mut self) -> Result<()> {
         let mut errors = Vec::new();
-        for (dest, source, _directory) in self.created.drain(..).rev() {
+        for (dest, source, directory) in self.created.drain(..).rev() {
             let remove = || -> Result<()> {
                 match fs::read_link(&dest) {
                     Ok(target) if target == source => (),
                     Err(e) if e.kind() == ErrorKind::NotFound => return Ok(()),
                     _ => bail!("link changed since creation"),
                 }
-                #[cfg(windows)]
-                if _directory {
-                    return Ok(fs::remove_dir(&dest)?);
-                }
-                Ok(fs::remove_file(&dest)?)
+                Ok(remove_link(&dest, directory)?)
             };
             if let Err(e) = remove() {
                 errors.push(format!("{}: {e:#}", dest.display()));
@@ -214,18 +234,11 @@ pub fn history(main: &Path, home: &Path) -> Result<()> {
 pub(crate) fn check_private_history(main: &Path, home: &Path) -> Result<()> {
     for (name, _) in history_items() {
         let dest = home.join(name);
-        match fs::symlink_metadata(&dest) {
-            Ok(metadata) if metadata.file_type().is_symlink() => {
-                let target = home.join(fs::read_link(&dest)?);
-                if crate::fsutil::absolute(&target)? == crate::fsutil::absolute(&main.join(name))? {
-                    bail!(
-                        "{} links to shared history while sharing is disabled; run with --share-history to finish setup or restore private history",
-                        dest.display()
-                    );
-                }
-            }
-            Err(e) if e.kind() != ErrorKind::NotFound => return Err(e.into()),
-            _ => (),
+        if links_to(&main.join(name), &dest)? {
+            bail!(
+                "{} links to shared history while sharing is disabled; run with --share-history to finish setup or --no-share-history to take the links out",
+                dest.display()
+            );
         }
     }
     Ok(())

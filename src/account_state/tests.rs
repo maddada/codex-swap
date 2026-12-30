@@ -134,7 +134,7 @@ fn history_registry_commit_failure_preserves_only_preexisting_links() {
     let registry = store.root.join("accounts.json");
     let before = std::fs::read(&registry).unwrap();
     let fault = inject(&registry, &[Point::AfterCommit]);
-    assert!(super::enable_history(&mut store, 1).is_err());
+    assert!(super::enable_history(&mut store, 1, false).is_err());
     assert!(!fault.commits().is_empty());
     assert_eq!(std::fs::read(registry).unwrap(), before);
     assert_eq!(std::fs::read_link(home.join("sessions")).unwrap(), source);

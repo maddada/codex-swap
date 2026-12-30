@@ -145,8 +145,56 @@ impl Transaction {
     }
 }
 
-/// Persist the account's explicit opt-in together with its saved-home links.
-pub(crate) fn enable_history(store: &mut Store, number: u32) -> Result<()> {
+/// Persist the account's explicit opt-in together with its saved-home links. An account
+/// with history of its own is refused, so a command that always passes `--share-history` never makes
+/// it visible to the others. `merge` (`--merge-history`) brings it along; an adopted home is the
+/// user's to merge.
+pub(crate) fn enable_history(store: &mut Store, number: u32, merge: bool) -> Result<()> {
+    let mut transaction = Transaction::new();
+    let mut set_aside = crate::own_history::SetAside::default();
+    let result = (|| {
+        let account = store
+            .data
+            .accounts
+            .iter_mut()
+            .find(|a| a.number == number)
+            .context("account was removed")?;
+        if merge {
+            anyhow::ensure!(
+                account.managed,
+                "--merge-history works for accounts xswap keeps itself; merge the history of {} by hand",
+                account.home.display()
+            );
+            set_aside.apply(&store.data.main_home, &account.home)?;
+        }
+        transaction
+            .history
+            .apply(&store.data.main_home, &account.home)?;
+        account.share_history = true;
+        transaction.write(&store.root.join("accounts.json"), &store.data)
+    })();
+    let failed = result.is_err();
+    let result = transaction.finish(result);
+    if failed {
+        // The links are gone again by now, so the names are free.
+        if let Err(e) = set_aside.undo() {
+            return result.context(format!("account history is in a set-aside folder: {e:#}"));
+        }
+    } else if let Some(folder) = set_aside.folder() {
+        eprintln!(
+            "xswap: this account's conversations are in the shared history again. Its own folders are kept in {}.",
+            folder.display()
+        );
+    }
+    result
+}
+
+/// CDXC:AgentProviders 2026-12-30 DECISION:
+/// GitHub maddada/codex-swap#34, promised by the user: `--no-share-history` takes out only the links xswap made, remembers the choice, and refuses while Codex runs on that account (the caller holds its exclusive lease). Conversations from before stay in the main home.
+/// The links go first: stopped halfway, the account still counts as shared and the next run makes them again.
+pub(crate) fn disable_history(store: &mut Store, number: u32) -> Result<()> {
+    crate::own_history::check_database_is_own(&store.data.main_home)?;
+    let mut links = crate::own_history::RemovedLinks::default();
     let mut transaction = Transaction::new();
     let result = (|| {
         let account = store
@@ -155,13 +203,18 @@ pub(crate) fn enable_history(store: &mut Store, number: u32) -> Result<()> {
             .iter_mut()
             .find(|a| a.number == number)
             .context("account was removed")?;
-        transaction
-            .history
-            .apply(&store.data.main_home, &account.home)?;
-        account.share_history = true;
+        links.take_out(&store.data.main_home, &account.home)?;
+        account.share_history = false;
         transaction.write(&store.root.join("accounts.json"), &store.data)
     })();
-    transaction.finish(result)
+    let failed = result.is_err();
+    let result = transaction.finish(result);
+    if failed {
+        if let Err(e) = links.put_back() {
+            return result.context(format!("shared links could not be put back: {e:#}"));
+        }
+    }
+    result
 }
 
 /// Keep staged credentials owned until the registry commit or its rollback is resolved.
