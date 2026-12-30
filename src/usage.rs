@@ -1,11 +1,11 @@
 use crate::{
     auth::Identity,
     cli::{Cli, Output},
-    store::{Account, Store, require_registered_identity},
+    store::{require_registered_identity, Account, Store},
     usage_client,
     usage_model::{self, Usage},
 };
-use anyhow::{Result, bail};
+use anyhow::{bail, Result};
 use chrono::Utc;
 use serde::{Deserialize, Serialize};
 use serde_json::json;
@@ -221,32 +221,90 @@ pub fn show(
             },
         }]
     };
-    let leases: Vec<_> = targets
-        .iter()
-        .map(|target| store.usage_lease(&target.home))
+    // Read each account's credentials under its short-lived shared lease and release the lease
+    // immediately before any HTTPS request so long usage fetches never block concurrent switches
+    // or logins on any account.
+    let prepared: Vec<(Target, Result<usage_client::Access>)> = targets
+        .into_iter()
+        .map(|target| {
+            let access = store
+                .usage_lease(&target.home)
+                .and_then(|_lease| usage_client::Access::from_home(&target.home, &target.identity));
+            (target, access)
+        })
         .collect();
     drop(store);
     let client = usage_client::client()?;
-    let reports: Vec<_> = targets
-        .into_iter()
-        .zip(leases)
-        .map(|(target, lease)| {
-            report(target, |target| {
-                let _lease = lease?;
-                if credit_expiry {
-                    crate::reset_client::fetch_usage_with_credit_details(
-                        &client,
-                        &target.home,
-                        &target.identity,
-                    )
-                } else {
-                    usage_client::fetch(&client, &target.home, &target.identity)
-                        .map(|(identity, response)| (identity, response, None))
-                }
-            })
-        })
-        .collect();
+    let reports = fetch_reports_bounded(prepared, &client, credit_expiry);
     print_reports(reports, output.json, compact, false)
+}
+
+const MAX_CONCURRENT_USAGE_FETCHES: usize = 4;
+
+fn fetch_reports_bounded(
+    prepared: Vec<(Target, Result<usage_client::Access>)>,
+    client: &reqwest::blocking::Client,
+    credit_expiry: bool,
+) -> Vec<AccountUsage> {
+    let count = prepared.len();
+    if count <= 1 {
+        return prepared
+            .into_iter()
+            .map(|(target, access)| {
+                report(target, |_| {
+                    let access = access?;
+                    if credit_expiry {
+                        crate::reset_client::fetch_usage_with_credit_details_for_access(
+                            client, access,
+                        )
+                    } else {
+                        usage_client::fetch_access(client, access)
+                            .map(|(identity, response)| (identity, response, None))
+                    }
+                })
+            })
+            .collect();
+    }
+    let slots: Vec<std::sync::Mutex<Option<(Target, Result<usage_client::Access>)>>> = prepared
+        .into_iter()
+        .map(|item| std::sync::Mutex::new(Some(item)))
+        .collect();
+    let results: Vec<std::sync::Mutex<Option<AccountUsage>>> =
+        (0..count).map(|_| std::sync::Mutex::new(None)).collect();
+    let next = std::sync::atomic::AtomicUsize::new(0);
+    let workers = count.min(MAX_CONCURRENT_USAGE_FETCHES);
+    std::thread::scope(|scope| {
+        for _ in 0..workers {
+            scope.spawn(|| loop {
+                let idx = next.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                if idx >= count {
+                    break;
+                }
+                let Some((target, access)) = slots[idx].lock().ok().and_then(|mut s| s.take())
+                else {
+                    continue;
+                };
+                let row = report(target, |_| {
+                    let access = access?;
+                    if credit_expiry {
+                        crate::reset_client::fetch_usage_with_credit_details_for_access(
+                            client, access,
+                        )
+                    } else {
+                        usage_client::fetch_access(client, access)
+                            .map(|(identity, response)| (identity, response, None))
+                    }
+                });
+                if let Ok(mut out) = results[idx].lock() {
+                    *out = Some(row);
+                }
+            });
+        }
+    });
+    results
+        .into_iter()
+        .filter_map(|slot| slot.into_inner().ok().flatten())
+        .collect()
 }
 
 pub fn show_snapshot(path: &Path) -> Result<()> {
@@ -350,13 +408,11 @@ mod tests {
             12.0
         );
         for report in &reports[1..4] {
-            assert!(
-                report
-                    .error
-                    .as_deref()
-                    .unwrap()
-                    .contains("setup is incomplete")
-            );
+            assert!(report
+                .error
+                .as_deref()
+                .unwrap()
+                .contains("setup is incomplete"));
             assert!(report.usage.is_none());
             assert!(report.account_id.is_none());
         }

@@ -1,5 +1,5 @@
 use crate::auth;
-use anyhow::{Context, Result, bail};
+use anyhow::{bail, Context, Result};
 use reqwest::{
     blocking::{Client, RequestBuilder},
     header::HeaderMap,
@@ -126,6 +126,10 @@ pub fn fetch(
     expected: &Option<auth::Identity>,
 ) -> Result<(auth::Identity, Response)> {
     let access = Access::from_home(home, expected)?;
+    fetch_access(client, access)
+}
+
+pub(crate) fn fetch_access(client: &Client, access: Access) -> Result<(auth::Identity, Response)> {
     let response = access.usage(client)?;
     Ok((access.identity, response))
 }
@@ -174,13 +178,11 @@ mod tests {
         let invalid = access.send_after(request(), "redemption", || {
             panic!("journaled before preflight")
         });
-        assert!(
-            invalid
-                .err()
-                .unwrap()
-                .to_string()
-                .contains("could not build")
-        );
+        assert!(invalid
+            .err()
+            .unwrap()
+            .to_string()
+            .contains("could not build"));
         access.token = "synthetic-only".into();
         let stopped = access.send_after(request(), "redemption", || bail!("journal unavailable"));
         assert_eq!(stopped.err().unwrap().to_string(), "journal unavailable");
