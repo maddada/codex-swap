@@ -27,6 +27,9 @@ SCOPE_TITLE = "Where should this account be used?"
 
 
 def own_terminal():
+    # Started in the background, a shell's child ignores Ctrl-C and hands that on.
+    for ended_by in (signal.SIGINT, signal.SIGQUIT):
+        signal.signal(ended_by, signal.SIG_DFL)
     os.setsid()
     fcntl.ioctl(0, termios.TIOCSCTTY, 0)
 
@@ -219,6 +222,9 @@ class Terminal:
         while label.encode() not in self.data[self.since_input:]:
             if time.monotonic() >= end or not self.read(max(0, end - time.monotonic())):
                 raise AssertionError(f"Missing {label!r}: {self.plain()[-1000:]}")
+
+    def control_free(self, frame):
+        return self.control.sub("", frame)
 
     def plain(self):
         return self.control.sub("", self.data.decode(errors="replace"))
@@ -547,7 +553,10 @@ class Dashboard(Accounts):
             moved = self.command("swap", "1", "2")
             self.assertEqual(moved.returncode, 0, moved.stderr)
             t.send(b"r")
-            t.wait("slot-2")
+            # The list is first painted as it was; a click on that one would meet the other account.
+            self.assertTrue(any(frame.index("slot-2") < frame.index("slot-1")
+                                for frame in map(t.control_free, t.painted_frames())
+                                if "slot-1" in frame and "slot-2" in frame), t.partial_frame())
             self.assertNotIn(b"\x1b[?1049l", t.data)
             t.click("slot-2")
         self.assertEqual(self.exitcode, 23, self.output)
