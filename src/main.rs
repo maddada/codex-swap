@@ -134,11 +134,14 @@ fn execute(cli: &Cli) -> anyhow::Result<()> {
             account,
             pick,
             share_history,
+            merge_history,
             no_share_history,
             args,
         } => {
             let mode = if *restartable {
                 launch::Mode::Restartable
+            } else if *merge_history {
+                launch::Mode::MergeHistory
             } else if *share_history {
                 launch::Mode::ShareHistory
             } else if *no_share_history {

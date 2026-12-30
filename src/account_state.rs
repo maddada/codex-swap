@@ -145,9 +145,11 @@ impl Transaction {
     }
 }
 
-/// Persist the account's explicit opt-in together with its saved-home links. A managed account that
-/// kept its own history brings it along; an adopted home is the user's to merge.
-pub(crate) fn enable_history(store: &mut Store, number: u32) -> Result<()> {
+/// Persist the account's explicit opt-in together with its saved-home links. An account
+/// with history of its own is refused, so a command that always passes `--share-history` never makes
+/// it visible to the others. `merge` (`--merge-history`) brings it along; an adopted home is the
+/// user's to merge.
+pub(crate) fn enable_history(store: &mut Store, number: u32, merge: bool) -> Result<()> {
     let mut transaction = Transaction::new();
     let mut set_aside = crate::own_history::SetAside::default();
     let result = (|| {
@@ -157,7 +159,12 @@ pub(crate) fn enable_history(store: &mut Store, number: u32) -> Result<()> {
             .iter_mut()
             .find(|a| a.number == number)
             .context("account was removed")?;
-        if account.managed {
+        if merge {
+            anyhow::ensure!(
+                account.managed,
+                "--merge-history works for accounts xswap keeps itself; merge the history of {} by hand",
+                account.home.display()
+            );
             set_aside.apply(&store.data.main_home, &account.home)?;
         }
         transaction

@@ -62,6 +62,8 @@ fn check_overrides(args: &[OsString], shared: bool) -> Result<()> {
 pub enum Mode {
     Account,
     ShareHistory,
+    /// Share, and add the history the account kept to itself to the main home.
+    MergeHistory,
     /// Stop sharing: the account keeps its own conversations from here on.
     OwnHistory,
     Restartable,
@@ -146,7 +148,10 @@ pub(crate) fn prepare_in_store(
         };
     let selected = selection.account;
     let home = selection.home;
-    let share_requested = matches!(mode, Mode::ShareHistory | Mode::Restartable);
+    let share_requested = matches!(
+        mode,
+        Mode::ShareHistory | Mode::MergeHistory | Mode::Restartable
+    );
     let own_requested = mode == Mode::OwnHistory;
     if own_requested {
         match &selected {
@@ -210,7 +215,11 @@ pub(crate) fn prepare_in_store(
     }
     if let Some(account) = &selected {
         if enabling {
-            crate::account_state::enable_history(&mut store, account.number)?;
+            crate::account_state::enable_history(
+                &mut store,
+                account.number,
+                mode == Mode::MergeHistory,
+            )?;
         } else if disabling {
             crate::account_state::disable_history(&mut store, account.number)?;
             eprintln!(

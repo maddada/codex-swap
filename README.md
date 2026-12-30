@@ -390,9 +390,13 @@ xswap run work --no-share-history
 
 This takes out the shared-history links in that account's home and nothing else, and remembers the choice for later launches. Conversations from before stay in the main home; new ones stay in the account's home. xswap refuses while Codex runs on that account, while the account is the main Codex login (its history is the main home's), and when the main `config.toml` sets `sqlite_home`, which every account reads.
 
-`--share-history` turns sharing on again. A managed account's own conversations and prompt history are then added to the main home, and its own folders are set aside in the account home as `own-history-<time>`, so nothing is deleted. A conversation both homes have is continued when the account's copy goes on from the shared one; if the two went different ways, the main home keeps its own and the account's stays in the folder set aside.
+```sh
+xswap run work --share-history --merge-history
+```
 
-Enable sharing when adding an account, before it creates private history. If an adopted home already contains history at these paths, xswap refuses to overwrite it. Preserve and merge that history explicitly before linking it, or keep that home private. Existing links must point to the chosen main home. xswap also refuses divergent config files or links rather than erasing them. If a Codex operation replaces a shared symlink with a real file, preserve/merge that file before the next shared launch; xswap detects the divergence.
+This turns sharing on again. `--share-history` alone is refused once the account has history of its own, so a launch command that always passes it never shows that history to the other accounts. With `--merge-history`, a managed account's own conversations and prompt history are added to the main home, and its own folders are set aside in the account home as `own-history-<time>`, so nothing is deleted. A conversation both homes have is continued when the account's copy goes on from the shared one; if the two went different ways, the main home keeps its own and the account's stays in the folder set aside.
+
+Enable sharing when adding an account, before it creates private history. If an adopted or previously private home already contains history at these paths, xswap refuses to overwrite it. Preserve and merge that history explicitly before linking it, or keep that home private. Existing links must point to the chosen main home. xswap also refuses divergent config files or links rather than erasing them. If a Codex operation replaces a shared symlink with a real file, preserve/merge that file before the next shared launch; xswap detects the divergence.
 
 Sharing means conversations are available to all the accounts you opt in. Resuming a conversation sends its context using the newly selected account. Sharing across Claude and Codex is not supported; this tool manages Codex only.
 

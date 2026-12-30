@@ -76,7 +76,9 @@ impl Fixture {
             .args(["--data-dir", self.data.to_str().unwrap()])
             .args(["--codex-home", self.main.to_str().unwrap()])
             .args(["--codex-bin", self.root.join("codex").to_str().unwrap()])
-            .args(["run", "work", flag, "--", "--version"])
+            .args(["run", "work"])
+            .args(flag.split(' ').filter(|flag| *flag != "--"))
+            .args(["--", "--version"])
             .env("HOME", &self.root)
             .env("XSWAP_STOP_CODEX", "never")
             .stdin(Stdio::null());
@@ -159,7 +161,13 @@ fn sharing_again_brings_every_conversation_and_keeps_the_accounts_own_copy() {
         .unwrap()
         .ino();
 
-    f.ok("--share-history");
+    // The flag alone, which other programs pass on every launch, never shows them to the others.
+    let refused = f.run("--share-history");
+    assert!(!refused.status.success());
+    assert!(stderr(&refused).contains("private history"));
+    assert!(!f.shares() && !f.main.join("sessions/b/new.jsonl").exists());
+
+    f.ok("--share-history --merge-history");
     assert!(f.shares() && ITEMS.iter().all(|name| f.linked(name)));
     let main = |name: &str| read(f.main.join(name));
     assert_eq!(main("sessions/b/new.jsonl"), "new\n");
@@ -189,7 +197,7 @@ fn a_failed_return_leaves_the_account_as_it_was() {
     f.ok("--no-share-history");
     private(&f.account.join("sessions/b/new.jsonl"), "new\n");
     private(&f.main.join("session_index.jsonl/in-the-way"), "");
-    assert!(!f.run("--share-history").status.success());
+    assert!(!f.run("--share-history --merge-history").status.success());
     assert!(!f.shares());
     assert_eq!(read(f.account.join("sessions/b/new.jsonl")), "new\n");
     assert!(ITEMS.iter().all(|name| !f.linked(name)));
