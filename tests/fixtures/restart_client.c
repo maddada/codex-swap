@@ -25,6 +25,14 @@ static void ignore_first_term(int sig) {
     signal(sig, SIG_DFL);
 }
 
+/* A client that is still writing when it is told to end. */
+static void save_and_exit(int sig) {
+    (void)sig;
+    sleep(1);
+    int saved = open("saved", O_WRONLY | O_CREAT, 0600);
+    _exit(saved < 0 ? 2 : 0);
+}
+
 static void exit_cleanly(int sig) {
     (void)sig;
     _exit(0);
@@ -58,6 +66,14 @@ int main(int argc, char **argv) {
         return 0;
     if (access("allow-clean-exit", F_OK) == 0)
         signal(SIGUSR1, exit_cleanly);
+    if (access("save-first", F_OK) == 0) {
+        signal(SIGTERM, save_and_exit);
+        signal(SIGHUP, save_and_exit);
+    }
+    if (access("never-ends", F_OK) == 0) {
+        signal(SIGTERM, SIG_IGN);
+        signal(SIGHUP, SIG_IGN);
+    }
     if (access("keep-tool", F_OK) == 0)
         start_tool();
     if (unlink("ignore-first-term") == 0)

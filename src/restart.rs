@@ -5,6 +5,7 @@ mod handoff;
 mod in_place;
 mod program;
 mod selection;
+mod signals;
 mod supervisor;
 pub use selection::{pick, sessions};
 mod terminals;
