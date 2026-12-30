@@ -13,6 +13,7 @@ mod launcher;
 mod login_staging;
 mod maintenance;
 mod mappings;
+mod own_history;
 mod picker;
 mod platform;
 mod preferences;
@@ -133,12 +134,15 @@ fn execute(cli: &Cli) -> anyhow::Result<()> {
             account,
             pick,
             share_history,
+            no_share_history,
             args,
         } => {
             let mode = if *restartable {
                 launch::Mode::Restartable
             } else if *share_history {
                 launch::Mode::ShareHistory
+            } else if *no_share_history {
+                launch::Mode::OwnHistory
             } else {
                 launch::Mode::Account
             };

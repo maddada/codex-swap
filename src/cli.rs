@@ -240,6 +240,9 @@ pub enum Action {
         /// Share transcripts, archives, history, session index and SQLite state.
         #[arg(long)]
         share_history: bool,
+        /// Keep this account's conversations to itself again, from now on; earlier ones stay in the main home.
+        #[arg(long, conflicts_with_all = ["share_history", "restartable"])]
+        no_share_history: bool,
         #[arg(last = true)]
         args: Vec<OsString>,
     },
