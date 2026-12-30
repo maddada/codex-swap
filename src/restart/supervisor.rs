@@ -320,6 +320,11 @@ pub(super) fn run_once(prepared: crate::launch::Prepared, pane: bool) -> Result<
         let _ = out.write_all(b"\x1b[?1000l\x1b[?1002l\x1b[?1003l\x1b[?1006l\x1b[?1004l\x1b[?2004l\x1b[?1049l\x1b[0m\x1b[?25h");
         let _ = out.flush();
     }
+    if super::signals::asked_to_end() {
+        // A ticket is not taken then: the switch finds no launcher and names the saved chat.
+        drop(dir);
+        exit(status);
+    }
     if let Some(ticket) = ticket {
         ensure!(
             foreground,
