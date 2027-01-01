@@ -52,6 +52,26 @@ pub(crate) struct Access {
 impl Access {
     pub(crate) fn from_home(home: &Path, expected: &Option<auth::Identity>) -> Result<Self> {
         let (auth, identity) = auth::verified_credentials(home, expected)?;
+        Self::from_verified(&auth, identity)
+    }
+
+    pub(crate) fn for_owner(
+        home: &Path,
+        saved: &auth::Identity,
+        key: &str,
+    ) -> Result<Self, &'static str> {
+        let bytes = crate::fsutil::optional_bytes(&home.join("auth.json"))
+            .map_err(|_| "unavailable")?
+            .ok_or("login")?;
+        let document = auth::decode_document(&bytes).map_err(|_| "login")?;
+        let identity = auth::identity_value(&document).map_err(|_| "login")?;
+        if !saved.same_owner(&identity) || auth::owner_key(&identity).as_deref().ok() != Some(key) {
+            return Err("identity");
+        }
+        Access::from_verified(&document, identity).map_err(|_| "login")
+    }
+
+    fn from_verified(auth: &Value, identity: auth::Identity) -> Result<Self> {
         let token = auth["tokens"]["access_token"]
             .as_str()
             .filter(|value| !value.is_empty())

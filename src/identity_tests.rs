@@ -479,3 +479,28 @@ fn unknown_saved_owner_cannot_export_or_request_usage_from_a_mutable_home() -> R
     );
     Ok(())
 }
+
+#[test]
+fn batch_distinguishes_contention_file_errors_and_login_changes() -> Result<()> {
+    let fixture = Fixture::new()?;
+    let source = fixture.home("source", &login("member-a", "demo@example.test"))?;
+    let mut store = Store::open(&fixture.cli)?;
+    let account = saved(&mut store, &source, None, None)?;
+    let key = auth::owner_key(account.identity.as_ref().unwrap())?;
+    let prepare = |key| crate::usage::batch::prepare(&store, &account, key).map(|_| ());
+    assert_eq!(prepare(&key), Ok(()));
+    let exclusive = fsutil::lock(&store.lease_path(&account.home)?, true, false)?;
+    assert_eq!(prepare(&key), Err("unavailable"));
+    drop(exclusive);
+    assert_eq!(prepare("different-key"), Err("identity"));
+    let path = account.home.join("auth.json");
+    fsutil::atomic_json(&path, &login("member-b", "demo@example.test"))?;
+    assert_eq!(prepare(&key), Err("identity"));
+    fsutil::atomic_json(&path, &json!({}))?;
+    assert_eq!(prepare(&key), Err("login"));
+    std::fs::remove_file(&path)?;
+    assert_eq!(prepare(&key), Err("login"));
+    std::fs::create_dir(&path)?;
+    assert_eq!(prepare(&key), Err("unavailable"));
+    Ok(())
+}

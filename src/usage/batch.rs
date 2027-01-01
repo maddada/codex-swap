@@ -2,17 +2,34 @@
 //! stdin maps slot numbers to usageKey from list --json. The key binds a slot
 //! to a member across moves between commands. No path or credential comes from stdin.
 use crate::{
-    auth,
     cli::Cli,
     reset_client::{CREDITS_URL, verify_report_owner},
-    store::{Store, require_registered_identity},
+    store::{Account, Store, require_registered_identity},
     usage_client::{self, Access, ReadError, Response},
 };
-use anyhow::{Result, ensure};
+use anyhow::Result;
 use serde_json::{Value, json};
-use std::{collections::BTreeMap, io::Read};
+use std::{
+    collections::BTreeMap,
+    io::Read,
+    time::{Duration, Instant},
+};
+
+pub(crate) fn prepare(store: &Store, account: &Account, key: &str) -> Result<Access, &'static str> {
+    let saved =
+        require_registered_identity(account.number, &account.identity).map_err(|_| "login")?;
+    // A switch or login holds the exclusive lease. Contention and filesystem
+    // errors say nothing about whether the account needs to sign in again.
+    let _lease = store
+        .usage_lease(&account.home)
+        .map_err(|_| "unavailable")?;
+    Access::for_owner(&account.home, saved, key)
+}
 
 pub(crate) fn show(cli: &Cli) -> Result<()> {
+    // Leave room for one final 10-second pair and serialization before the
+    // caller's 45-second timeout. Preserve finished rows on a slow network.
+    let last_start = Instant::now() + Duration::from_secs(32);
     let selected: BTreeMap<u32, String> =
         serde_json::from_reader(std::io::stdin().lock().take(1024 * 1024))?;
     let store = Store::open(cli)?;
@@ -24,36 +41,38 @@ pub(crate) fn show(cli: &Cli) -> Result<()> {
             continue;
         };
         let account = store.effective_account(account, live.as_ref());
-        let access = (|| -> Result<Access> {
-            require_registered_identity(number, &account.identity)?;
-            let _lease = store.usage_lease(&account.home)?;
-            let access = Access::from_home(&account.home, &account.identity)?;
-            ensure!(auth::owner_key(&access.identity)? == *key, "login changed");
-            Ok(access)
-        })();
+        let access = prepare(&store, &account, key);
         prepared.push((number, key, access));
     }
     drop(store);
     let client = usage_client::client()?;
     let accounts = super::bounded(prepared, |(number, key, access)| {
         let mut row = json!({"number":number,"usageKey":key});
-        let Ok(access) = access else {
-            row["error"] = json!("login");
-            return row;
+        let access = match access {
+            Ok(access) if Instant::now() < last_start => access,
+            Ok(_) => {
+                row["error"] = json!("unavailable");
+                return row;
+            }
+            Err(error) => {
+                row["error"] = json!(error);
+                return row;
+            }
         };
         // The two endpoints are independent. Keep a detail failure separate from quota.
-        let (quota, credits) = std::thread::scope(|scope| {
+        let (quota, fetched_at, credits) = std::thread::scope(|scope| {
             let details =
                 scope.spawn(|| access.send(client.get(CREDITS_URL), "reset credit details"));
             (
                 access.usage(&client),
+                chrono::Utc::now(),
                 details.join().expect("credit worker failed"),
             )
         });
         match checked(quota, &access) {
             Ok(body) => {
                 row["usage"] = quota_fields(&body);
-                row["fetchedAt"] = json!(chrono::Utc::now().to_rfc3339());
+                row["fetchedAt"] = json!(fetched_at.to_rfc3339());
                 match checked(credits, &access) {
                     Ok(body) => row["credits"] = credit_fields(&body),
                     Err(error) => row["creditError"] = json!(error),
