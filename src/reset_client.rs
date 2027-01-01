@@ -5,18 +5,17 @@
 use crate::{
     auth::Identity,
     cli::Cli,
-    store::{require_registered_identity, Account, Store},
+    store::{Account, Store, require_registered_identity},
     usage_client::{self, Access, Response},
     usage_model,
 };
-use anyhow::{bail, Context, Result};
+use anyhow::{Context, Result, bail};
 use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
-use serde_json::{json, Value};
+use serde_json::{Value, json};
 use std::{
     collections::HashSet,
     fs::File,
-    path::Path,
     time::{Duration, Instant},
 };
 
@@ -293,15 +292,6 @@ fn usage_with_details(
     merge_credit_details(access.usage(client)?, details, &access.identity)
 }
 
-pub fn fetch_usage_with_credit_details(
-    client: &reqwest::blocking::Client,
-    home: &Path,
-    expected: &Option<Identity>,
-) -> Result<(Identity, Response, Option<String>)> {
-    let access = Access::from_home(home, expected)?;
-    fetch_usage_with_credit_details_for_access(client, access)
-}
-
 pub(crate) fn fetch_usage_with_credit_details_for_access(
     client: &reqwest::blocking::Client,
     access: Access,
@@ -537,11 +527,12 @@ mod tests {
         assert_eq!(s.available_count, Some(2));
         assert_eq!(s.windows[0].remaining_percent, 1.0);
         assert!(s.credits.is_none());
-        assert!(s
-            .require_credit_details()
-            .unwrap_err()
-            .to_string()
-            .contains("HTTP 503"));
+        assert!(
+            s.require_credit_details()
+                .unwrap_err()
+                .to_string()
+                .contains("HTTP 503")
+        );
         assert!(redeem_if_current(&s, "stale", |_| true, || panic!("sent")).is_err());
 
         let detail = |value| {

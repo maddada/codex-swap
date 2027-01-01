@@ -1,5 +1,5 @@
 use crate::auth;
-use anyhow::{bail, Context, Result};
+use anyhow::{Context, Result, bail};
 use reqwest::{
     blocking::{Client, RequestBuilder},
     header::HeaderMap,
@@ -120,6 +120,7 @@ impl Access {
 /// CDXC:AgentProviders 2026-09-06 WHY:
 /// Codex owns refresh-token rotation in each account home; usage reads its current access token because competing refreshes can invalidate a running Codex login.
 /// The endpoint and account header follow OpenUsage's CodexUsageClient; see THIRD_PARTY_NOTICES.md.
+#[cfg(test)]
 pub fn fetch(
     client: &Client,
     home: &Path,
@@ -178,11 +179,13 @@ mod tests {
         let invalid = access.send_after(request(), "redemption", || {
             panic!("journaled before preflight")
         });
-        assert!(invalid
-            .err()
-            .unwrap()
-            .to_string()
-            .contains("could not build"));
+        assert!(
+            invalid
+                .err()
+                .unwrap()
+                .to_string()
+                .contains("could not build")
+        );
         access.token = "synthetic-only".into();
         let stopped = access.send_after(request(), "redemption", || bail!("journal unavailable"));
         assert_eq!(stopped.err().unwrap().to_string(), "journal unavailable");
