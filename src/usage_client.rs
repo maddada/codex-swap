@@ -11,6 +11,22 @@ use std::{io::Read, path::Path, time::Duration};
 const USAGE_URL: &str = "https://chatgpt.com/backend-api/wham/usage";
 const MAX_RESPONSE_BYTES: u64 = 1024 * 1024;
 
+#[derive(Debug)]
+pub(crate) enum ReadError {
+    Rejected,
+    Limited(String),
+    Invalid(String),
+}
+impl std::fmt::Display for ReadError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(match self {
+            Self::Rejected => "Codex access token expired or was rejected; run Codex for this account to refresh its login, or use xswap login <account>",
+            Self::Limited(message) | Self::Invalid(message) => message,
+        })
+    }
+}
+impl std::error::Error for ReadError {}
+
 pub struct Response {
     pub body: Value,
     pub headers: HeaderMap,
@@ -36,6 +52,26 @@ pub(crate) struct Access {
 impl Access {
     pub(crate) fn from_home(home: &Path, expected: &Option<auth::Identity>) -> Result<Self> {
         let (auth, identity) = auth::verified_credentials(home, expected)?;
+        Self::from_verified(&auth, identity)
+    }
+
+    pub(crate) fn for_owner(
+        home: &Path,
+        saved: &auth::Identity,
+        key: &str,
+    ) -> Result<Self, &'static str> {
+        let bytes = crate::fsutil::optional_bytes(&home.join("auth.json"))
+            .map_err(|_| "unavailable")?
+            .ok_or("login")?;
+        let document = auth::decode_document(&bytes).map_err(|_| "login")?;
+        let identity = auth::identity_value(&document).map_err(|_| "login")?;
+        if !saved.same_owner(&identity) || auth::owner_key(&identity).as_deref().ok() != Some(key) {
+            return Err("identity");
+        }
+        Access::from_verified(&document, identity).map_err(|_| "login")
+    }
+
+    fn from_verified(auth: &Value, identity: auth::Identity) -> Result<Self> {
         let token = auth["tokens"]["access_token"]
             .as_str()
             .filter(|value| !value.is_empty())
@@ -85,12 +121,12 @@ impl Access {
         })?;
         let status = response.status();
         if status.as_u16() == 401 {
-            bail!(
-                "Codex access token expired or was rejected; run Codex for this account to refresh its login, or use xswap login <account>"
-            );
+            bail!(ReadError::Rejected);
         }
         if status.as_u16() == 429 {
-            bail!("Codex {operation} API is rate limited (HTTP 429); retry later");
+            bail!(ReadError::Limited(format!(
+                "Codex {operation} API is rate limited (HTTP 429); retry later"
+            )));
         }
         if !status.is_success() {
             bail!(
@@ -108,7 +144,9 @@ impl Access {
             bail!("Codex {operation} response is too large");
         }
         let body: Value = serde_json::from_slice(&bytes).map_err(|_| {
-            anyhow::anyhow!("Codex {operation} API returned invalid JSON (contents omitted)")
+            ReadError::Invalid(format!(
+                "Codex {operation} API returned invalid JSON (contents omitted)"
+            ))
         })?;
         if !body.is_object() {
             bail!("Codex {operation} API returned an invalid response");
@@ -120,12 +158,17 @@ impl Access {
 /// CDXC:AgentProviders 2026-09-06 WHY:
 /// Codex owns refresh-token rotation in each account home; usage reads its current access token because competing refreshes can invalidate a running Codex login.
 /// The endpoint and account header follow OpenUsage's CodexUsageClient; see THIRD_PARTY_NOTICES.md.
+#[cfg(test)]
 pub fn fetch(
     client: &Client,
     home: &Path,
     expected: &Option<auth::Identity>,
 ) -> Result<(auth::Identity, Response)> {
     let access = Access::from_home(home, expected)?;
+    fetch_access(client, access)
+}
+
+pub(crate) fn fetch_access(client: &Client, access: Access) -> Result<(auth::Identity, Response)> {
     let response = access.usage(client)?;
     Ok((access.identity, response))
 }

@@ -56,10 +56,12 @@ fn execute(cli: &Cli) -> anyhow::Result<()> {
             all,
             compact,
             credit_expiry,
+            batch,
             from_json,
             output,
         } => match from_json {
             Some(path) => usage::show_snapshot(path),
+            None if *batch => usage::batch::show(cli),
             None => usage::show(
                 cli,
                 account.as_deref(),

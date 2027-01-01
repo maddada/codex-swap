@@ -122,9 +122,12 @@ fn document(home: &Path) -> Result<Option<Value>> {
     let Some(bytes) = crate::fsutil::optional_bytes(&home.join("auth.json"))? else {
         return Ok(None);
     };
-    let value: Value = serde_json::from_slice(&bytes)
-        .map_err(|_| anyhow::anyhow!("invalid Codex auth.json (contents omitted)"))?;
-    Ok(Some(value))
+    decode_document(&bytes).map(Some)
+}
+
+pub(crate) fn decode_document(bytes: &[u8]) -> Result<Value> {
+    serde_json::from_slice(bytes)
+        .map_err(|_| anyhow::anyhow!("invalid Codex auth.json (contents omitted)"))
 }
 
 /// When this home's login was last refreshed, with the identity it belongs to; `None` when the
@@ -144,7 +147,7 @@ pub fn credentials(home: &Path) -> Result<(Value, Identity)> {
         .context("no file-based ChatGPT login here; sign in with Codex first")
 }
 
-fn identity_value(value: &Value) -> Result<Identity> {
+pub(crate) fn identity_value(value: &Value) -> Result<Identity> {
     if let Some(timestamp) = optional_string(value, "last_refresh")? {
         timestamp
             .parse::<chrono::DateTime<chrono::Utc>>()

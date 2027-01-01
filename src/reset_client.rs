@@ -16,11 +16,11 @@ use serde_json::{Value, json};
 use std::{
     collections::HashSet,
     fs::File,
-    path::Path,
     time::{Duration, Instant},
 };
 
-const CREDITS_URL: &str = "https://chatgpt.com/backend-api/wham/rate-limit-reset-credits";
+pub(crate) const CREDITS_URL: &str =
+    "https://chatgpt.com/backend-api/wham/rate-limit-reset-credits";
 const CONSUME_URL: &str = "https://chatgpt.com/backend-api/wham/rate-limit-reset-credits/consume";
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -126,7 +126,7 @@ impl Target {
     }
 }
 
-fn verify_report_owner(body: &Value, owner: &Identity) -> Result<()> {
+pub(crate) fn verify_report_owner(body: &Value, owner: &Identity) -> Result<()> {
     // The usage endpoint can echo the account plus membership identity; some
     // versions omit these fields. Always verify any supplied routing evidence.
     let user_id = owner.user_id.as_deref();
@@ -293,12 +293,10 @@ fn usage_with_details(
     merge_credit_details(access.usage(client)?, details, &access.identity)
 }
 
-pub fn fetch_usage_with_credit_details(
+pub(crate) fn fetch_usage_with_credit_details_for_access(
     client: &reqwest::blocking::Client,
-    home: &Path,
-    expected: &Option<Identity>,
+    access: Access,
 ) -> Result<(Identity, Response, Option<String>)> {
-    let access = Access::from_home(home, expected)?;
     let (response, detail_error) = usage_with_details(&access, client)?;
     Ok((access.identity, response, detail_error))
 }

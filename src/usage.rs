@@ -11,6 +11,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::json;
 use std::path::{Path, PathBuf};
 
+pub(crate) mod batch;
 pub(crate) mod compact;
 
 #[derive(Deserialize, Serialize)]
@@ -221,32 +222,68 @@ pub fn show(
             },
         }]
     };
-    let leases: Vec<_> = targets
-        .iter()
-        .map(|target| store.usage_lease(&target.home))
+    // Read each account's credentials under its short-lived shared lease and release the lease
+    // immediately before any HTTPS request so long usage fetches never block concurrent switches
+    // or logins on any account.
+    let prepared: Vec<(Target, Result<usage_client::Access>)> = targets
+        .into_iter()
+        .map(|target| {
+            let access = store
+                .usage_lease(&target.home)
+                .and_then(|_lease| usage_client::Access::from_home(&target.home, &target.identity));
+            (target, access)
+        })
         .collect();
     drop(store);
     let client = usage_client::client()?;
-    let reports: Vec<_> = targets
-        .into_iter()
-        .zip(leases)
-        .map(|(target, lease)| {
-            report(target, |target| {
-                let _lease = lease?;
-                if credit_expiry {
-                    crate::reset_client::fetch_usage_with_credit_details(
-                        &client,
-                        &target.home,
-                        &target.identity,
-                    )
-                } else {
-                    usage_client::fetch(&client, &target.home, &target.identity)
-                        .map(|(identity, response)| (identity, response, None))
-                }
-            })
-        })
-        .collect();
+    let reports = fetch_reports_bounded(prepared, &client, credit_expiry);
     print_reports(reports, output.json, compact, false)
+}
+
+const MAX_CONCURRENT_USAGE_FETCHES: usize = 4;
+
+fn fetch_reports_bounded(
+    prepared: Vec<(Target, Result<usage_client::Access>)>,
+    client: &reqwest::blocking::Client,
+    credit_expiry: bool,
+) -> Vec<AccountUsage> {
+    let fetch = |(target, access): (Target, Result<usage_client::Access>)| {
+        report(target, |_| {
+            let access = access?;
+            if credit_expiry {
+                crate::reset_client::fetch_usage_with_credit_details_for_access(client, access)
+            } else {
+                usage_client::fetch_access(client, access)
+                    .map(|(identity, response)| (identity, response, None))
+            }
+        })
+    };
+    bounded(prepared, fetch)
+}
+
+fn bounded<T: Send, R: Send>(prepared: Vec<T>, fetch: impl Fn(T) -> R + Sync) -> Vec<R> {
+    let workers = prepared.len().min(MAX_CONCURRENT_USAGE_FETCHES);
+    if workers <= 1 {
+        return prepared.into_iter().map(fetch).collect();
+    }
+    let mut results: Vec<_> = (0..prepared.len()).map(|_| None).collect();
+    // Claim a target and its output slot together. Never hold the queue lock during HTTP.
+    let queue = std::sync::Mutex::new(prepared.into_iter().zip(&mut results));
+    std::thread::scope(|scope| {
+        for _ in 0..workers {
+            scope.spawn(|| {
+                loop {
+                    let next = queue.lock().expect("usage queue poisoned").next();
+                    let Some((item, slot)) = next else { break };
+                    *slot = Some(fetch(item));
+                }
+            });
+        }
+    });
+    results
+        .into_iter()
+        .map(|row| row.expect("worker filled usage slot"))
+        .collect()
 }
 
 pub fn show_snapshot(path: &Path) -> Result<()> {

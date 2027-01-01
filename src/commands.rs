@@ -16,6 +16,7 @@ struct AccountView {
     email: Option<String>,
     account_id: Option<String>,
     user_id: Option<String>,
+    usage_key: Option<String>,
     plan: Option<String>,
     home: std::path::PathBuf,
     saved_home: std::path::PathBuf,
@@ -50,6 +51,7 @@ fn view(store: &Store, account: &Account, live: Option<&Account>) -> AccountView
         email: labels.and_then(|i| i.email.clone()),
         account_id: identity.as_ref().map(|i| i.account_id.clone()),
         user_id: identity.as_ref().and_then(|i| i.user_id.clone()),
+        usage_key: identity.as_ref().and_then(|id| auth::owner_key(id).ok()),
         plan: labels.and_then(|i| i.plan.clone()),
         home: effective.home,
         saved_home: account.home.clone(),
@@ -112,7 +114,9 @@ pub fn list(cli: &Cli, output: &Output) -> Result<()> {
         .map(|a| view(&store, a, live.as_ref()))
         .collect();
     if output.json {
-        emit(&json!({"schemaVersion": 1, "accounts": serde_json::to_value(accounts)?}))?;
+        emit(
+            &json!({"schemaVersion": 1, "usageBatchVersion": 1, "accounts": serde_json::to_value(accounts)?}),
+        )?;
     } else if accounts.is_empty() {
         println!("No saved accounts. Use xswap add or xswap add --login.");
     } else {
