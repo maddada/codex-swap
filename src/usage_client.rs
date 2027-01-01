@@ -11,6 +11,22 @@ use std::{io::Read, path::Path, time::Duration};
 const USAGE_URL: &str = "https://chatgpt.com/backend-api/wham/usage";
 const MAX_RESPONSE_BYTES: u64 = 1024 * 1024;
 
+#[derive(Debug)]
+pub(crate) enum ReadError {
+    Rejected,
+    Limited(String),
+    Invalid(String),
+}
+impl std::fmt::Display for ReadError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(match self {
+            Self::Rejected => "Codex access token expired or was rejected; run Codex for this account to refresh its login, or use xswap login <account>",
+            Self::Limited(message) | Self::Invalid(message) => message,
+        })
+    }
+}
+impl std::error::Error for ReadError {}
+
 pub struct Response {
     pub body: Value,
     pub headers: HeaderMap,
@@ -85,12 +101,12 @@ impl Access {
         })?;
         let status = response.status();
         if status.as_u16() == 401 {
-            bail!(
-                "Codex access token expired or was rejected; run Codex for this account to refresh its login, or use xswap login <account>"
-            );
+            bail!(ReadError::Rejected);
         }
         if status.as_u16() == 429 {
-            bail!("Codex {operation} API is rate limited (HTTP 429); retry later");
+            bail!(ReadError::Limited(format!(
+                "Codex {operation} API is rate limited (HTTP 429); retry later"
+            )));
         }
         if !status.is_success() {
             bail!(
@@ -108,7 +124,9 @@ impl Access {
             bail!("Codex {operation} response is too large");
         }
         let body: Value = serde_json::from_slice(&bytes).map_err(|_| {
-            anyhow::anyhow!("Codex {operation} API returned invalid JSON (contents omitted)")
+            ReadError::Invalid(format!(
+                "Codex {operation} API returned invalid JSON (contents omitted)"
+            ))
         })?;
         if !body.is_object() {
             bail!("Codex {operation} API returned an invalid response");

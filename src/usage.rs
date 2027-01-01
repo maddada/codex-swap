@@ -11,6 +11,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::json;
 use std::path::{Path, PathBuf};
 
+pub(crate) mod batch;
 pub(crate) mod compact;
 
 #[derive(Deserialize, Serialize)]
@@ -257,6 +258,10 @@ fn fetch_reports_bounded(
             }
         })
     };
+    bounded(prepared, fetch)
+}
+
+fn bounded<T: Send, R: Send>(prepared: Vec<T>, fetch: impl Fn(T) -> R + Sync) -> Vec<R> {
     let workers = prepared.len().min(MAX_CONCURRENT_USAGE_FETCHES);
     if workers <= 1 {
         return prepared.into_iter().map(fetch).collect();

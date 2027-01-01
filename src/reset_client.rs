@@ -19,7 +19,8 @@ use std::{
     time::{Duration, Instant},
 };
 
-const CREDITS_URL: &str = "https://chatgpt.com/backend-api/wham/rate-limit-reset-credits";
+pub(crate) const CREDITS_URL: &str =
+    "https://chatgpt.com/backend-api/wham/rate-limit-reset-credits";
 const CONSUME_URL: &str = "https://chatgpt.com/backend-api/wham/rate-limit-reset-credits/consume";
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -125,7 +126,7 @@ impl Target {
     }
 }
 
-fn verify_report_owner(body: &Value, owner: &Identity) -> Result<()> {
+pub(crate) fn verify_report_owner(body: &Value, owner: &Identity) -> Result<()> {
     // The usage endpoint can echo the account plus membership identity; some
     // versions omit these fields. Always verify any supplied routing evidence.
     let user_id = owner.user_id.as_deref();

@@ -90,6 +90,9 @@ pub enum Action {
         /// Fetch credit details and include the earliest reported voucher expiry in JSON.
         #[arg(long, requires = "json", conflicts_with = "from_json")]
         credit_expiry: bool,
+        // Machine interface for selected logins from list --json.
+        #[arg(long, hide = true, requires = "json", conflicts_with_all = ["account","all","credit_expiry","from_json"])]
+        batch: bool,
         /// Display a saved xswap usage --json report offline.
         #[arg(long, value_name = "FILE", requires = "compact", conflicts_with_all = ["all", "account"])]
         from_json: Option<PathBuf>,
